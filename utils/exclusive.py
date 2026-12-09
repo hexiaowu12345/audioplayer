@@ -180,6 +180,21 @@ def mpv_args(perfect=False, rate=0, bits=0):
         args.append('--audio-format=s32')
         if rate:
             args.append('--audio-samplerate=%d' % int(rate))
+    # 桌面也吃这两项：采样率锁、音频缓冲。
+    # （Android 的 URB / 微帧档位在桌面没有对应物，由系统音频栈负责排包）
+    try:
+        from utils import usbdac
+        lock = usbdac.get_rate_lock()
+        if lock and not (perfect and rate):
+            args.append('--audio-samplerate=%d' % int(lock))
+        try:
+            buf = float(usbdac._settings().get('audio_buffer_sec') or 0)
+        except Exception:
+            buf = 0.0
+        if buf > 0:
+            args.append('--audio-buffer=%.2f' % buf)
+    except Exception:
+        pass
     return args
 
 
@@ -259,20 +274,6 @@ def alsa_volume_controls(card):
         if m:
             names.append(m.group(1))
     return names
-
-
-def get_hw_volume():
-    """读当前硬件音量百分比；读不到返回 None。"""
-    b = detect_backend()
-    if b == _WASAPI:
-        iface, _why = _windows_endpoint()
-        if iface is None:
-            return None
-        try:
-            return int(round(iface.GetMasterVolumeLevelScalar() * 100))
-        except Exception:
-            return None
-    return None
 
 
 def set_hw_volume(pct, cfg=None):

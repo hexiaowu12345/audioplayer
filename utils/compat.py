@@ -24,7 +24,6 @@ def platform_matrix():
     rows.append(_line('Python', 'OK', '%s  (%s)' % (sys.version.split()[0], sys.executable)))
 
     from utils import exclusive as x
-    b = x.detect_backend()
     okb, whyb = x.available()
     rows.append(_line('独占输出后端', 'OK' if okb else 'NO', x.backend_note()))
     rows.append(_line('独占输出可用', 'OK' if okb else 'WARN', whyb if not okb else '可用'))
@@ -125,7 +124,6 @@ def simulate():
         results.append(('跨平台残留路径', 'NO', repr(exc)))
 
     # 5) 模拟另外两个后端（Linux ALSA / Windows WASAPI）
-    real = u.__dict__  # noqa: F841  占位，避免误删变量
     import utils.exclusive as x
     bak_backend = x.detect_backend
     for name, bk, want in (('模拟 Linux ALSA 后端', 'alsa', '--ao=alsa'),

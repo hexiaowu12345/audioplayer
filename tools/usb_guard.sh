@@ -11,7 +11,10 @@
 #
 # 由播放器在启动独占时自动拉起（单实例），也可以手动跑：
 #   sh tools/usb_guard.sh
-SINK_PAT="audioplayer_usb/bin/usbsink"
+# 残留 usbsink 的命令行里带的是绝对路径。新旧两个位置都要认：
+#   ~/.local/share/audioplayer/bin/<ABI>/usbsink   （现在的可执行副本）
+#   ~/audioplayer_usb/bin/usbsink                  （老位置）
+SINK_PAT="audioplayer[^ ]*/usbsink"
 
 # 单实例：已经有 guard 在跑就直接退出
 if pgrep -f "usb_guard[.]sh" >/dev/null 2>&1; then

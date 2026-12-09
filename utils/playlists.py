@@ -118,22 +118,30 @@ def rename(old, new):
     return save_all(data)
 
 
-def add_tracks(name, paths):
-    """把曲目加进歌单（自动去重），返回实际新增数量。"""
+def add_tracks(name, paths, at=None):
+    """把曲目加进歌单（自动去重），返回实际新增数量。
+
+    at: 目标位置（1-based）。不传就追加到末尾。
+    """
     data = load_all()
     real = find_existing(name)
     pl = data.get(real) if real else None
     if not pl:
         return -1
     tracks = pl.setdefault('tracks', [])
-    added = 0
+    fresh = []
     for p in paths:
-        if p and os.path.exists(p) and p not in tracks:
-            tracks.append(p)
-            added += 1
-    if added:
-        save_all(data)
-    return added
+        if p and os.path.exists(p) and p not in tracks and p not in fresh:
+            fresh.append(p)
+    if not fresh:
+        return 0
+    if at is None:
+        tracks.extend(fresh)
+    else:
+        pos = max(1, min(len(tracks) + 1, int(at)))
+        tracks[pos - 1:pos - 1] = fresh
+    save_all(data)
+    return len(fresh)
 
 
 def move_track(name, index, target=None, delta=None):

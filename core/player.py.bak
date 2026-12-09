@@ -1,0 +1,158 @@
+import os
+import sys
+import time
+import subprocess
+from .config import FFPLAY_PATH
+from utils.usbaudio import apply_to_env, extra_player_args
+
+# ==================== 平台差异：进程挂起 / 恢复 ====================
+_IS_WINDOWS = sys.platform.startswith('win')
+
+if _IS_WINDOWS:
+    import ctypes
+    _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    _ntdll    = ctypes.WinDLL('ntdll')
+
+    _kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    _kernel32.OpenProcess.restype  = ctypes.c_void_p
+    _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _kernel32.CloseHandle.restype  = ctypes.c_int
+    _ntdll.NtSuspendProcess.argtypes = [ctypes.c_void_p]
+    _ntdll.NtSuspendProcess.restype  = ctypes.c_long
+    _ntdll.NtResumeProcess.argtypes  = [ctypes.c_void_p]
+    _ntdll.NtResumeProcess.restype   = ctypes.c_long
+
+    _PROCESS_SUSPEND_RESUME = 0x0800
+    _CREATE_NO_WINDOW       = 0x08000000
+
+    def _suspend_process(pid):
+        h = _kernel32.OpenProcess(_PROCESS_SUSPEND_RESUME, False, pid)
+        if not h: return False
+        try:    return _ntdll.NtSuspendProcess(h) == 0
+        finally: _kernel32.CloseHandle(h)
+
+    def _resume_process(pid):
+        h = _kernel32.OpenProcess(_PROCESS_SUSPEND_RESUME, False, pid)
+        if not h: return False
+        try:    return _ntdll.NtResumeProcess(h) == 0
+        finally: _kernel32.CloseHandle(h)
+
+    def _popen_kwargs():
+        return {'creationflags': _CREATE_NO_WINDOW}
+else:
+    import signal as _signal
+
+    def _suspend_process(pid):
+        try: os.kill(pid, _signal.SIGSTOP); return True
+        except Exception: return False
+
+    def _resume_process(pid):
+        try: os.kill(pid, _signal.SIGCONT); return True
+        except Exception: return False
+
+    def _popen_kwargs():
+        return {}
+
+class Player:
+    def __init__(self, env):
+        self.env = env
+        self.proc = None
+        self.start_offset = 0.0
+        self._duration = 0.0
+        self._started_at = None
+        self._paused_at = None
+        self._paused_accum = 0.0
+        self._paused = False
+
+    def _build_cmd(self, file_path):
+        is_ffplay = 'ffplay' in os.path.basename(FFPLAY_PATH).lower()
+        if is_ffplay:
+            cmd = [FFPLAY_PATH, '-nodisp', '-autoexit', '-loglevel', 'error']
+            if self.start_offset:
+                cmd += ['-ss', f'{self.start_offset:.3f}']
+            cmd.append(file_path)
+        else:
+            cmd = [FFPLAY_PATH, '--no-video', '--no-terminal', '--really-quiet']
+            cmd += extra_player_args()      # USB 独占输出（可选，默认不启用）
+            if self.start_offset:
+                cmd += [f'--start=+{self.start_offset:.3f}']
+            cmd.append(file_path)
+        return cmd
+
+    def start(self, file_path, duration=0.0, offset=0.0):
+        self.stop()
+        self.start_offset = max(0.0, float(offset or 0.0))
+        self._duration = float(duration or 0.0)
+        self._started_at = time.time()
+        self._paused_at = None
+        self._paused_accum = 0.0
+        self._paused = False
+        kwargs = {'env': apply_to_env(self.env), 'stdin': subprocess.DEVNULL}
+        kwargs.update(_popen_kwargs())
+        self.proc = subprocess.Popen(self._build_cmd(file_path), **kwargs)
+
+    def is_playing(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def returncode(self):
+        """播放进程的退出码（还在播放 / 未启动时返回 None）。"""
+        if self.proc is None:
+            return None
+        return self.proc.poll()
+
+    def play_elapsed(self):
+        """本次 start() 后实际经过的秒数（暂停时间不计入）。"""
+        if self._started_at is None:
+            return 0.0
+        now = self._paused_at if self._paused else time.time()
+        return max(0.0, now - self._started_at - self._paused_accum)
+
+    def is_paused(self):
+        return self._paused and self.is_playing()
+
+    def current_position(self):
+        if self._started_at is None:
+            return self.start_offset
+        now = self._paused_at if self._paused else time.time()
+        elapsed = now - self._started_at - self._paused_accum
+        return self.start_offset + max(0.0, elapsed)
+
+    def duration(self):
+        return self._duration
+
+    def pause(self):
+        if not self.is_playing() or self._paused: return False
+        if not _suspend_process(self.proc.pid): return False
+        self._paused = True
+        self._paused_at = time.time()
+        return True
+
+    def resume(self):
+        if not self.is_playing() or not self._paused: return False
+        if not _resume_process(self.proc.pid): return False
+        self._paused_accum += time.time() - self._paused_at
+        self._paused_at = None
+        self._paused = False
+        return True
+
+    def stop(self):
+        if self.proc is None: return
+        if self.proc.poll() is None:
+            if self._paused:
+                _resume_process(self.proc.pid)
+                self._paused = False
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                try: self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired: pass
+        else:
+            try: self.proc.wait()
+            except Exception: pass
+        self.proc = None
+        self._started_at = None
+        self._paused_at = None
+        self._paused_accum = 0.0
+        self._paused = False

@@ -9,6 +9,9 @@ from utils import usbdac
 # ==================== 平台差异：进程挂起 / 恢复 ====================
 _IS_WINDOWS = sys.platform.startswith('win')
 
+# "Termux:API 卡住"的提示只打一次，别每首歌刷一遍
+_API_STUCK_NOTICE = {'said': False}
+
 if _IS_WINDOWS:
     import ctypes
     _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -66,6 +69,7 @@ class Player:
         self._paused = False
         self.usb = None          # 非 None 时走 USB 独占输出（无 root）
         self._usb_died = False
+        self._last_was_usb = False   # 上一首是不是我们自己独占放的（决定切歌要等多久）
 
     def _build_cmd(self, file_path):
         is_ffplay = 'ffplay' in os.path.basename(FFPLAY_PATH).lower()
@@ -75,7 +79,8 @@ class Player:
                 cmd += ['-ss', f'{self.start_offset:.3f}']
             cmd.append(file_path)
         else:
-            cmd = [FFPLAY_PATH, '--no-video', '--no-terminal', '--really-quiet']
+            cmd = [FFPLAY_PATH, '--no-video', '--no-terminal', '--really-quiet',
+                   '--input-ipc-server=%s' % self._ipc_path()]
             xargs = self._exclusive_args()
             if xargs is None:
                 # 默认：AudioTrack/AAudio 直通，尽量少的处理
@@ -105,6 +110,24 @@ class Player:
                                       rate=getattr(self, '_src_rate', 0))
         except Exception:
             return None
+
+    def _ipc_path(self):
+        d = os.environ.get('TMPDIR') or '/tmp'
+        return os.path.join(d, 'audioplayer_mpv.sock')
+
+    def _ipc_send(self, command):
+        """通过 mpv 的 IPC socket 发命令（实时调音量就用它）。"""
+        import socket
+        import json
+        try:
+            sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sk.settimeout(0.6)
+            sk.connect(self._ipc_path())
+            sk.sendall((json.dumps({'command': command}) + '\n').encode('utf-8'))
+            sk.close()
+            return True
+        except Exception:
+            return False
 
     def _errlog_path(self):
         for d in (os.environ.get('TMPDIR'), '/data/data/com.termux/files/usr/tmp',
@@ -145,6 +168,7 @@ class Player:
             self._excl = None      # 本次运行已降级，别再每首都卡一秒
         self._mpv_volume = None
         self._src_rate = 0
+        self._usb_rate_retry = False      # "猜的采样率"只允许重试一次/首
         # 不管走哪条路，先把源采样率拿到（极致完美输出要用）
         try:
             from core.scanner import get_audio_metadata
@@ -155,8 +179,15 @@ class Player:
 
         if self._excl:
             if self._excl['backend'] == 'termux':
-                self._start_usb(file_path, {'device': self._excl.get('device')})
-                return
+                try:
+                    self._start_usb(file_path, {'device': self._excl.get('device')})
+                    return
+                except Exception as exc:
+                    # _start_usb 内部一般自己就降级了；能抛到这里的是
+                    # "termux-usb 根本没法用"这类问题 —— 直接走系统输出，
+                    # 千万别让它冒到引擎那边被计成"这首播放失败"。
+                    print('  [USB] 这一首改用系统输出：%s' % exc)
+                    self._last_was_usb = False
             try:
                 from core.scanner import get_audio_metadata
                 meta = get_audio_metadata(file_path) or {}
@@ -178,9 +209,24 @@ class Player:
             kwargs['stderr'] = self._errlog
         except Exception:
             self._errlog = None
+        try:
+            os.remove(self._ipc_path())      # 清掉上次残留的 socket
+        except OSError:
+            pass
         self.proc = subprocess.Popen(self._build_cmd(file_path), **kwargs)
 
     def _start_usb(self, file_path, cfg):
+        # Termux:API 卡住时 termux-usb 无论列设备还是起 usbsink 都会一直不回。
+        # 这种情况下每首歌白等 3 秒再落回系统输出，还会堆一堆僵尸进程，
+        # 所以连续两次查询失败就直接放弃独占（提示一次，不再逐首重试）。
+        if usbdac.devs_query_failed() and usbdac.devs_query_timeouts() >= 2:
+            if not _API_STUCK_NOTICE['said']:
+                _API_STUCK_NOTICE['said'] = True
+                print('  [USB] termux-usb 连续 %d 次没有响应（Termux:API 卡住了）'
+                      % usbdac.devs_query_timeouts())
+                print('         修法：点开一次 Termux:API 应用（或强停后重开），再 usb on')
+                print('         本次运行先用系统输出播放，不影响听歌')
+            raise RuntimeError('termux-usb 没响应：%s' % (usbdac.devs_query_error() or '超时'))
         src_rate, src_bits = 0, 0
         try:
             from core.scanner import get_audio_metadata
@@ -198,40 +244,86 @@ class Player:
         prof = usbdac.get_profile(cfg.get('device'))
         # 强制抢占内核驱动时，必须用"这台设备真实探测过"的拓扑，不能用内置兜底
         if usbdac.get_force() and prof.get('_source') != 'cache':
-            raise RuntimeError('还没探测过本机这枚设备的真实拓扑；'
+            raise RuntimeError('还没探测过当前设备的真实拓扑；'
                                '先 set-usb probe（或 set-usb test）成功一次，再 set-usb on force')
-        rate, bits, notes = usbdac.choose_format(src_rate, src_bits, 2, profile=prof)
+        _choice = {}
+        rate, bits, notes = usbdac.choose_format(src_rate, src_bits, 2, profile=prof,
+                                                 info=_choice)
+        guessed_rate = bool(_choice.get('guessed'))
         for n in notes:
             print('  [USB] ' + n)
         lock = usbdac.get_rate_lock()
         if lock:
             print('  [USB] 已锁定 %d Hz 输出（设备时钟改不动时的折中办法）' % lock)
+        # ---- A: 静默抢占 ----
+        # 自己的输出已经在 start() 开头 stop() 掉了，这里再等系统把 DAC 放开。
+        # Poweramp 的"暂停时释放 USB DAC"就是这个道理：流不停，接口就一直被占。
+        # ---- D: 采样率变化时插入静默窗口 ----
+        changed, last_rate = usbdac.note_rate(rate)
+        if changed and usbdac.get_reconfig_wait() > 0:
+            ms = usbdac.get_reconfig_wait()
+            print('  [USB] 采样率 %d -> %d Hz，静默 %d ms 让设备重新锁定'
+                  % (last_rate, rate, ms))
+            time.sleep(ms / 1000.0)
+
         # 采样率改不动？先借系统输出把设备时钟预热到目标值再抢
         if usbdac.get_force() and usbdac.warmup_enabled():
             ok_w, msg_w = usbdac.warmup_rate(rate)
             print('  [USB] ' + msg_w)
 
+        # 预热/自己刚停掉输出之后，等 HAL 真正释放设备再抢（可配，默认 800ms）
+        # 但"上一首也是我们自己独占放完的"这种情况，设备一直是我们在拿，
+        # 没有别的进程要放开 —— 再等 800ms 纯粹是每首多卡一秒多。
+        # 这里只在"从系统输出切过来 / 首次起播 / 用户按过 replay"时等满，
+        # 连续独占切歌只等 150ms（够内核把接口重新挂上）。
+        rel_full = usbdac.get_release_wait()
+        if getattr(self, '_last_was_usb', False) and not getattr(self, '_usb_died', False):
+            rel = min(rel_full, 150)
+        else:
+            rel = rel_full
+        if rel > 0:
+            time.sleep(rel / 1000.0)
+
         try:
             self.usb = usbdac.UsbPlayback(
                 file_path, rate=rate, bits=bits, ch=2,
-                offset=self.start_offset, buf_sec=0.5,
+                offset=self.start_offset, buf_sec=0.5, src_rate=src_rate,
                 device=cfg.get('device'),
                 volume_mode=usbdac.get_volume_mode(),
                 volume_pct=usbdac.volume_percent(),
                 profile=prof, force=usbdac.get_force())
+            try:
+                from core.engine import _dbg as _eng_dbg
+                _eng_dbg('usb-start: file=%s rate=%d bits=%d' % (
+                    os.path.basename(file_path or ''), rate, bits))
+            except Exception:
+                pass
             self.usb.start()
             self._usb_died = False
             # 起播自检：必须看到 "alt N 已激活" 才算真开流
-            if not self.usb.wait_ready(2.5):
+            if not self.usb.wait_ready(3.0):
                 rc = self.usb.sink_returncode()
                 hint = usbdac.sink_exit_hint(rc) if rc is not None else '迟迟没开流'
-                raise RuntimeError('%s　%s' % (hint, self.usb.failed_log(4)))
+                log = self.usb.failed_log(5)
+                if rc == 7 or '占用' in log:
+                    hint += '（判定：有别的音频正在使用这块声卡）'
+                raise RuntimeError('%s　%s' % (hint, log))
+            try:
+                from core.engine import _dbg as _eng_dbg
+                _eng_dbg('usb-ready: ok')
+            except Exception:
+                pass
             self.proc = self.usb.dec      # 时长/退出码逻辑复用 ffmpeg 进程
             usbdac.note_usb_success()
+            self._last_was_usb = True      # 下一首切歌不用再等满 release_wait
+            try:
+                usbdac.mark_rate_ok(rate)      # 实测成功，记住这档采样率
+            except Exception:
+                pass
             if self.usb.volume_mode == 'hw':
                 sup = self.usb.sink.hw_volume_supported()
                 if sup is False:
-                    print('  [USB] 这枚小尾巴不提供硬件音量，本次按 0 dB 输出；'
+                    print('  [USB] 当前设备不提供硬件音量，本次按 0 dB 输出；'
                           '要调音量请用 vol sw')
             return
         except Exception as exc:
@@ -242,8 +334,34 @@ class Player:
                 pass
             self.usb = None
             self.proc = None
+            try:
+                from core.engine import _dbg as _eng_dbg
+                _eng_dbg('usb-fail -> mpv: %s' % str(exc)[:120])
+            except Exception:
+                pass
+            # 刚才是"按源采样率猜着送"的：说明设备不吃这一档，记成坏档位，
+            # 换成设备默认档位（48k）再试一次。不然 44.1k 的源会永远走系统输出。
+            if guessed_rate and not getattr(self, '_usb_rate_retry', False):
+                self._usb_rate_retry = True
+                try:
+                    usbdac.mark_rate_bad(rate)
+                    self._usb_rate_guessed = rate
+                    print('  [USB] %d Hz 起不来（%s）' % (int(rate), str(exc)[:60]))
+                    print('  [USB] 已把这一档记进"坏档位"，改用设备默认档位重试一次')
+                except Exception:
+                    pass
+                return self._start_usb(file_path, cfg)
             print('[USB 独占输出不可用，已回退系统输出] %s' % exc)
-            usbdac.note_usb_failure(str(exc))
+            if usbdac.devs_query_failed():
+                # Termux:API 卡住的时候 termux-usb -l 会一直不回，超时后我们拿不到设备列表。
+                # 这种情况不能算"独占失败" —— 以前会累加到 2 次就把整轮降级成系统输出。
+                print('  [USB] 这次是 termux-usb -l 没响应（Termux:API 那边卡住了），'
+                      '不算独占失败')
+                print('         恢复：点开一次 Termux:API 应用（或强停后重开），再 usb on')
+                print('         本次这一首先用系统输出播放')
+            else:
+                usbdac.note_usb_failure(str(exc))
+            self._last_was_usb = False      # 这一首落到系统输出，下一首重新等 HAL 放开
 
         kwargs = {'env': apply_to_env(self.env), 'stdin': subprocess.DEVNULL}
         kwargs.update(_popen_kwargs())
@@ -275,20 +393,28 @@ class Player:
         return self.usb.info()
 
     def set_volume(self, pct):
-        """硬件音量实时生效；软件音量返回 False（下一首生效）。"""
+        """调音量。返回 True 表示已经实时生效。
+
+        优先级：USB 独占的硬件音量 -> 非 Termux 后端的系统音量
+                -> mpv IPC 实时改（默认这条路）
+        """
+        pct = max(0, min(100, int(pct)))
         if self.usb is not None:
             return self.usb.set_volume(pct)
         try:
             from utils import exclusive
-            if getattr(self, '_excl', None) and all(
-                    [self._excl.get('backend') in ('alsa', 'wasapi')]):
+            if getattr(self, '_excl', None) and self._excl.get('backend') in ('alsa', 'wasapi'):
                 ok, _msg = exclusive.set_hw_volume(pct, self._excl)
                 if ok:
                     return True
-            if self.proc is not None and self.proc.poll() is None:
-                self._mpv_volume = int(pct)   # 下次启动 mpv 时带上 --volume
         except Exception:
             pass
+        # mpv 在跑：走 IPC 立刻改，不用等下一首
+        if self.proc is not None and self.proc.poll() is None:
+            if self._ipc_send(['set_property', 'volume', pct]):
+                self._mpv_volume = pct
+                return True
+        self._mpv_volume = pct        # 记下来，下次起播带上 --volume
         return False
 
     def volume_mode(self):
@@ -303,7 +429,26 @@ class Player:
         if self.usb is not None:
             ok = self.usb.alive()
             if not ok:
-                self._usb_died = True
+                # 区分三种情况：
+                #   finished is None -> 其实还在放（刚退出的一瞬间），不置标志
+                #   finished True    -> usbsink 正常退出(rc=0)，是这首歌放完了
+                #   其它            -> 真的中断了（rc≠0），才按"独占断开"处理
+                finished = None
+                try:
+                    finished = self.usb.finished_ok()
+                except Exception as _e:
+                    # 判断函数本身出错时，宁可当成"正常放完"进下一首，
+                    # 也不要置 usb_died 去重放（那会变成死循环）。
+                    try:
+                        from core.engine import _dbg as _eng_dbg
+                        _eng_dbg('finished_ok 异常，按正常结束处理: %r' % (_e,))
+                    except Exception:
+                        pass
+                    finished = True
+                if finished is None:
+                    ok = True
+                elif finished is False:
+                    self._usb_died = True
             return ok
         return self.proc is not None and self.proc.poll() is None
 

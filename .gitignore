@@ -1,0 +1,21 @@
+# 运行期产物，不进仓库
+__pycache__/
+*.pyc
+*.pyo
+
+# 日志（diag 采集、错误包等）
+logs/
+*.log
+*.zip
+
+# 本机状态：播放进度、设置、扫描缓存、设备档案
+progress.json
+scan_cache.json
+usb_devices.json
+dac_profiles.json
+usb_exclusive.json
+usb_audio.json
+
+# 编辑器 / 系统
+.DS_Store
+.vscode/

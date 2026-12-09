@@ -1,7 +1,6 @@
 import os
 import sys
 import json
-import subprocess
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_FILE = os.path.join(_ROOT, 'usb_audio.json')
@@ -95,11 +94,6 @@ def is_root():
         return os.geteuid() == 0
     except Exception:
         return False
-
-
-def device_hint(card):
-    """给 mpv/ffplay 用的 ALSA 设备名。"""
-    return f"hw:{card['index']},0"
 
 
 def summary_line():

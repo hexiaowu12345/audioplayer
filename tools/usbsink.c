@@ -80,6 +80,29 @@ static int usb_control(uint8_t reqtype, uint8_t req, uint16_t value,
 }
 
 static int set_alt(int alt);
+/* GETDRIVER：接口当前有没有内核驱动（返回 0 = 没有） */
+static int iface_has_driver(int ifno)
+{
+    struct usbdevfs_getdriver gd;
+    memset(&gd, 0, sizeof gd);
+    gd.interface = (unsigned int)ifno;
+    if (ioctl(g_fd, USBDEVFS_GETDRIVER, &gd) < 0) return 0;
+    return gd.driver[0] ? 1 : 0;
+}
+
+/* CONNECT / DISCONNECT 不是顶层 ioctl，必须裹进 USBDEVFS_IOCTL 才生效。
+   直发一定 ENOTTY —— 这就是以前"重新绑定失败(Not a typewriter)"的根因。 */
+static int usbfs_sub(int ifno, unsigned int code)
+{
+    struct usbdevfs_ioctl ctl;
+    memset(&ctl, 0, sizeof ctl);
+    ctl.ifno = ifno;
+    ctl.ioctl_code = code;
+    ctl.data = NULL;
+    if (ioctl(g_fd, USBDEVFS_IOCTL, &ctl) < 0) return -errno;
+    return 0;
+}
+
 static void release_iface(void);
 
 /* 采样率/音量这类"类请求"是发给控制接口(AC)的，
@@ -202,13 +225,46 @@ static void release_iface(void)
         g_extra_claimed[i] = -1;
     }
     g_nextra = 0;
-    for (int i = g_ndisc - 1; i >= 0; i--) {
-        int ifno = g_disconnected_list[i];
-        if (ioctl(g_fd, USBDEVFS_CONNECT, &ifno) == 0)
+    /* 先把 AC 接口(0)交回去：snd-usb-audio 的 probe 从 AC 起来，
+       它一绑上就会顺手把 AS/录音接口一起重新接管，比逐个 CONNECT 靠谱得多。 */
+    int order[4] = { -1, -1, -1, -1 };
+    int on = 0;
+    if (g_ac_iface >= 0) order[on++] = g_ac_iface;
+    order[on++] = g_iface;
+    if (g_cap_iface >= 0 && g_cap_iface != g_ac_iface && g_cap_iface != g_iface)
+        order[on++] = g_cap_iface;
+
+    int okbind = 0;
+    for (int k = 0; k < on; k++) {
+        int ifno = order[k];
+        if (ifno < 0) continue;
+        if (iface_has_driver(ifno)) { okbind++; continue; }
+        int r = usbfs_sub(ifno, USBDEVFS_CONNECT);
+        usleep(300000);
+        if (iface_has_driver(ifno)) {
+            okbind++;
             fprintf(stderr, "[收尾] 内核驱动已重新绑定接口 %d\n", ifno);
-        else
-            fprintf(stderr, "[收尾] 接口 %d 重新绑定失败(%s)，建议拔插一次小尾巴\n",
-                    ifno, strerror(errno));
+        } else {
+            fprintf(stderr, "[收尾] 接口 %d 重新绑定失败(%s)\n",
+                    ifno, r < 0 ? strerror(-r) : "驱动没接住");
+        }
+    }
+
+    /* 还有接口没驱动 -> 用 RESET 让整块设备重新枚举（不需要 root）。
+       这是实测唯一能把 snd-usb-audio 救回来的手段。 */
+    if (okbind < on || (g_iface >= 0 && !iface_has_driver(g_iface))) {
+        fprintf(stderr, "[收尾] 仍有接口没绑回驱动，发 USBDEVFS_RESET 重新枚举\n");
+        if (ioctl(g_fd, USBDEVFS_RESET, NULL) == 0) {
+            usleep(1500000);
+            if (g_iface >= 0 && iface_has_driver(g_iface))
+                fprintf(stderr, "[收尾] RESET 后驱动已恢复，系统音频可正常使用\n");
+            else
+                fprintf(stderr, "[收尾] RESET 后仍无驱动，只能拔插一次小尾巴\n");
+        } else {
+            fprintf(stderr, "[收尾] RESET 失败(%s)，只能拔插一次小尾巴\n", strerror(errno));
+        }
+    } else {
+        fprintf(stderr, "[收尾] 驱动已全部交回，系统音频正常\n");
     }
     g_ndisc = 0;
     g_disconnected = 0;
@@ -229,11 +285,55 @@ static int g_vol_min = 0, g_vol_max = 0, g_vol_res = 1, g_vol_ok = 0;
 static int g_vol_pct = 100;
 static int g_ctl_fd = -1;
 
+/* ===== 软件音量 =====
+   硬件音量调不动时（设备没有 Feature Unit，或者 SET_CUR 被 STALL），
+   以前是塞进 ffmpeg 的 volume 滤镜 —— 起播时定死，播放中改音量不生效。
+   现在改成在送数前实时缩放采样，音量键立刻生效。 */
+static int g_soft_vol = -1;        /* -1 = 关闭；0..100 = 百分比 */
+static int g_vol_dbg = 0;          /* 首包电平自检只打一次 */
+static double g_last_rms = -1.0;   /* 最近一次送出的包（缩放后）的 dBFS */
+static double g_soft_gain = 1.0;
+static int g_force_soft = 0;       /* --soft-vol 1：不管硬件，只用软件音量 */
+static int g_no_clock = 0;         /* 实验：完全不碰采样率 */
+static int g_clock_first = 0;      /* 实验：先设采样率再切 alt */
+static int g_uac1_clock = 0;       /* 实验：用端点半请求（UAC1 写法）设采样率 */
+static int g_clock_sel = 0;        /* 实验：先写 CLOCK_SELECTOR 再设频率 */
+static int g_settle_ms = 0;        /* 实验：设完采样率后等设备重锁再开流 */
+static int g_clock_iface = -1;     /* 实验：时钟请求 wIndex 低字节用哪个接口号 */
+static int g_hw_blind = 0;         /* --hw-vol-blind 1：GET_RANGE 失败时按假定范围盲写 */
+static int g_asap = 0;             /* 0=自己排帧号(能形成真正的预排队列)，1=交给内核 ASAP */
+static int g_denom = 1000;        /* 1000=每 ms 一包；8000=每 125us(高速微帧) 一包 */
+
+static void soft_vol_set(int pct)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    g_soft_vol = pct;
+    double p = pct / 100.0;
+    g_soft_gain = pow(p, 1.8);     /* 和 volume_gain() 一致的 1.8 次律（比平方听感更跟手） */
+}
+
+
+/* UAC2 的 wIndex 是 (实体号 << 8) | 接口号。
+   以前这里写反成 (接口号 << 8) | 实体号，于是：
+     clock  -> wIndex=0x0009，低字节 9 被 usbfs 当成接口号 -> EPERM（采样率设不上）
+     volume -> wIndex=0x0002，低字节 2 被当成录音接口   -> 设备 STALL -> EPIPE
+   这两处是"采样率设不动 + 音量调不了"的真正根因。 */
+static uint16_t uac2_index_if(int entity, int ifno)
+{
+    if (ifno < 0) ifno = (g_ac_iface < 0) ? 0 : (g_ac_iface & 0xFF);
+    return (uint16_t)(((entity & 0xFF) << 8) | (ifno & 0xFF));
+}
+static uint16_t uac2_index(int entity)
+{
+    int ifno = (g_ac_iface < 0) ? 0 : (g_ac_iface & 0xFF);
+    return (uint16_t)(((entity & 0xFF) << 8) | ifno);
+}
+
 static int volume_probe(void)
 {
     uint8_t b[6] = {0, 0, 0, 0, 0, 0};
-    int r = usb_control(0xA1, 0x82, 0x0200,
-                        (uint16_t)((g_ac_iface << 8) | g_vol_unit), b, 6, 1000);
+    int r = usb_control(0xA1, 0x82, 0x0200, uac2_index(g_vol_unit), b, 6, 1000);
     if (r < 0) return r;
     g_vol_min = (int16_t)(b[0] | (b[1] << 8));
     g_vol_max = (int16_t)(b[2] | (b[3] << 8));
@@ -246,8 +346,7 @@ static int volume_probe(void)
 static int volume_get(void)
 {
     uint8_t b[2] = {0, 0};
-    int r = usb_control(0xA1, 0x81, 0x0200,
-                        (uint16_t)((g_ac_iface << 8) | g_vol_unit), b, 2, 1000);
+    int r = usb_control(0xA1, 0x81, 0x0200, uac2_index(g_vol_unit), b, 2, 1000);
     if (r < 0) return r;
     return (int16_t)(b[0] | (b[1] << 8));
 }
@@ -258,7 +357,12 @@ static int volume_set_pct(int pct)
     if (!g_vol_ok) return -1;
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
-    long v = (long)g_vol_max + (long)(g_vol_min - g_vol_max) * (long)(100 - pct) / 100;
+    /* 用和软件音量一致的感知曲线：gain = p^1.8 -> dB = 20*log10(gain)。
+       这样 vol 50 在硬件/软件两种模式下听感一致，不会再出现"vol 80 听着像 60%"。
+       寄存器单位是 1/256 dB，0 dB 在 max 端。 */
+    double p = pct / 100.0;
+    double db = 20.0 * log10(pow(p < 0.0001 ? 0.0001 : p, 1.8));
+    long v = (long)(db * 256.0);
     if (v > g_vol_max) v = g_vol_max;
     if (v < g_vol_min) v = g_vol_min;
     v = (v / g_vol_res) * g_vol_res;
@@ -266,7 +370,7 @@ static int volume_set_pct(int pct)
     int r = -1;
     /* 依次试：master(cn=0) / 通道1 / 通道2；以及 wIndex 只带实体号的写法。
        有些设备的 Feature Unit 不支持 master 通道，必须逐个通道设。 */
-    int idxs[2] = { (g_ac_iface << 8) | g_vol_unit, g_vol_unit };
+    int idxs[2] = { uac2_index(g_vol_unit), g_vol_unit };
     for (int k = 0; k < 2 && r < 0; k++) {
         for (int cn = 0; cn <= 2 && r < 0; cn++) {
             r = usb_control(0x21, 0x01, (uint16_t)(0x0200 | cn),
@@ -281,8 +385,7 @@ static int volume_set_pct(int pct)
     g_vol_pct = pct;
     /* 0% 顺便静音，避免极小音量仍有底噪 */
     uint8_t mute = (pct == 0) ? 1 : 0;
-    usb_control(0x21, 0x01, 0x0100,
-                (uint16_t)((g_ac_iface << 8) | g_vol_unit), &mute, 1, 1000);
+    usb_control(0x21, 0x01, 0x0100, uac2_index(g_vol_unit), &mute, 1, 1000);
     return 0;
 }
 
@@ -297,10 +400,12 @@ static void ctl_pump(void)
             if (buf[i] == 'V' && i + 1 < n) {
                 int pct = buf[i + 1];
                 i++;
-                if (volume_set_pct(pct) == 0)
+                if (!g_force_soft && volume_set_pct(pct) == 0)
                     fprintf(stderr, "[音量] 硬件音量 -> %d%%\n", g_vol_pct);
-                else
-                    fprintf(stderr, "[音量] 设置失败\n");
+                else {
+                    soft_vol_set(pct);
+                    fprintf(stderr, "[音量] 软件音量 -> %d%%（实时生效）\n", g_soft_vol);
+                }
             }
         }
     }
@@ -310,8 +415,7 @@ static int clock_get_cur(void)
 {
     if (g_uac2) {
         uint32_t v = 0;
-        int r = usb_control(0xA1, 0x81, 0x0100,
-                            (uint16_t)((g_ac_iface << 8) | g_clock), &v, 4, 1000);
+        int r = usb_control(0xA1, 0x81, 0x0100, uac2_index_if(g_clock, g_clock_iface), &v, 4, 1000);
         if (r >= 0) return (int)v;
         unsigned char b[3] = {0, 0, 0};
         r = usb_control(0xA2, 0x81, 0x0100, (uint16_t)g_ep_out, b, 3, 1000);
@@ -329,8 +433,7 @@ static int clock_get_range(uint32_t *lo, uint32_t *hi, uint32_t *res)
 {
     if (g_uac2) {
         uint32_t b[3] = {0, 0, 0};
-        int r = usb_control(0xA1, 0x82, 0x0100,
-                            (uint16_t)((g_ac_iface << 8) | g_clock), b, 12, 1000);
+        int r = usb_control(0xA1, 0x82, 0x0100, uac2_index_if(g_clock, g_clock_iface), b, 12, 1000);
         if (r < 0) return r;
         *lo = b[0]; *hi = b[1]; *res = b[2];
         return 0;
@@ -351,8 +454,7 @@ static int clock_set_cur(uint32_t rate);
 static int clock_set_cur(uint32_t rate)
 {
     if (g_uac2) {
-        int r = usb_control(0x21, 0x01, 0x0100,
-                            (uint16_t)((g_ac_iface << 8) | g_clock), &rate, 4, 1000);
+        int r = usb_control(0x21, 0x01, 0x0100, uac2_index_if(g_clock, g_clock_iface), &rate, 4, 1000);
         if (r >= 0) return r;
         /* 内核的 usbfs 会把 wIndex 低字节当成接口号去校验（UAC2 这里是实体号），
            于是返回 ENOENT。退回 UAC1 的"端点采样率"写法，很多 UAC2 设备也认。 */
@@ -508,22 +610,54 @@ static double now_sec(void)
 /* 现在"应该"发到第几包了（开头给 3 包余量，避免起播抖动） */
 /* 提前量：一直比实时快 24ms 排队，让内核手里始终有几帧余量，
    否则"刚好赶上"的发包方式一旦抖动就会断断续续。 */
-#define SEND_LEAD_MS 24.0
+static double g_lead_ms = 24.0;    /* 发送提前量，可配（--lead） */
 
 static long long packets_due(void)
 {
     if (g_t0 <= 0.0) g_t0 = now_sec();
-    double el = now_sec() - g_t0 + SEND_LEAD_MS / 1000.0;
-    if (el < 0) el = 0;
-    return (long long)(el * 1000.0);
+    double el = now_sec() - g_t0 + g_lead_ms / 1000.0;
+    return (long long)(el * (double)g_denom);
 }
 
 static int next_packet_bytes(void)
 {
     uint64_t num = g_frame_acc + (uint64_t)g_rate;
-    int frames = (int)(num / 1000);
-    g_frame_acc = num % 1000;
+    int frames = (int)(num / g_denom);
+    g_frame_acc = num % g_denom;
     return frames * g_ch * g_bytes;
+}
+
+static void soft_vol_apply(uint8_t *p, size_t bytes)
+{
+    if (g_soft_vol < 0 || g_soft_gain >= 0.99999) return;
+    size_t frame = (size_t)g_ch * (size_t)g_bytes;
+    if (!frame) return;
+    size_t ns = bytes / frame;
+    for (size_t i = 0; i < ns; i++) {
+        uint8_t *o = p + i * frame;
+        for (int c = 0; c < g_ch; c++, o += g_bytes) {
+            if (g_bytes == 2) {
+                int16_t v; memcpy(&v, o, 2);
+                int32_t t = (int32_t)((double)v * g_soft_gain);
+                if (t > 32767) t = 32767; else if (t < -32768) t = -32768;
+                int16_t o16 = (int16_t)t; memcpy(o, &o16, 2);
+            } else if (g_bytes == 3) {
+                int32_t v = (int32_t)((uint32_t)o[0] | ((uint32_t)o[1] << 8) | ((uint32_t)o[2] << 16));
+                if (v & 0x800000) v -= 0x1000000;
+                int32_t t = (int32_t)((double)v * g_soft_gain);
+                if (t > 8388607) t = 8388607; else if (t < -8388608) t = -8388608;
+                o[0] = (uint8_t)(t & 0xFF);
+                o[1] = (uint8_t)((t >> 8) & 0xFF);
+                o[2] = (uint8_t)((t >> 16) & 0xFF);
+            } else {
+                int32_t v; memcpy(&v, o, 4);
+                int64_t t = (int64_t)((double)v * g_soft_gain);
+                if (t > 2147483647LL) t = 2147483647LL;
+                else if (t < -2147483648LL) t = -2147483648LL;
+                int32_t o32 = (int32_t)t; memcpy(o, &o32, 4);
+            }
+        }
+    }
 }
 
 static int fill_and_submit(urb_slot_t *s)
@@ -535,7 +669,10 @@ static int fill_and_submit(urb_slot_t *s)
     /* 节拍控制：到期的包数 - 已提交 = 这次最多能装几包 */
     long long due = packets_due();
     long long can = due - g_submitted;
-    if (can <= 0) return 0;              /* 还没到下一包的时间 */
+    /* 攒满一整包 URB 再提交。以前 can 只要 >0 就发 1 个包的 URB，
+       结果"在途"长期只有 1，内核手里只有 4ms 数据，抖一下就丢帧。 */
+    if (can <= 0) return 0;              /* 还没到该发的节拍 */
+    /* 允许"能发几包发几包"，配合自己排帧号，内核手里才会真正攒出 lead 那么厚的队列 */
     int npk = (can < g_fs) ? (int)can : g_fs;
 
     for (int i = 0; i < npk; i++) {
@@ -544,6 +681,38 @@ static int fill_and_submit(urb_slot_t *s)
         if (got < (size_t)want) {
             memset(s->buf + u->buffer_length + got, 0, (size_t)want - got);
             g_underrun_packets++;
+        }
+        if (got) {
+            /* 一次性自检：打印缩放前后的头两个采样，确认软件音量真的落到数据上 */
+            if (!g_vol_dbg && g_bytes == 2 && got >= 8) {
+                int16_t *q = (int16_t *)(s->buf + u->buffer_length);
+                int a0 = q[0], a1 = q[1];
+                soft_vol_apply(s->buf + u->buffer_length, got);
+                q = (int16_t *)(s->buf + u->buffer_length);
+                fprintf(stderr, "[音量] 首包电平 %d,%d -> %d,%d（增益 %.3f）\n",
+                        a0, a1, q[0], q[1], g_soft_gain);
+                g_vol_dbg = 1;
+            } else {
+                soft_vol_apply(s->buf + u->buffer_length, got);
+            }
+            /* 统计最近一包的电平：音量改了这里必须跟着变，否则说明没生效 */
+            if (g_bytes == 2) {
+                int16_t *q = (int16_t *)(s->buf + u->buffer_length);
+                size_t ns = got / 2;
+                if (ns > 0) {
+                    double acc = 0.0;
+                    size_t step = (ns > 256) ? (ns / 256) : 1;
+                    size_t cnt = 0;
+                    for (size_t k = 0; k < ns; k += step) {
+                        double v = (double)q[k] / 32768.0;
+                        acc += v * v; cnt++;
+                    }
+                    if (cnt) {
+                        double r = 10.0 * log10(acc / cnt + 1e-12);
+                        g_last_rms = r;
+                    }
+                }
+            }
         }
         u->iso_frame_desc[i].length = want;
         u->iso_frame_desc[i].actual_length = 0;
@@ -556,8 +725,11 @@ static int fill_and_submit(urb_slot_t *s)
     u->status = 0;
     /* 显式给出起始帧号，包与包之间不留空帧；
        第一包用 ISO_ASAP 让内核给个起点，之后自己续。 */
-    if (g_next_frame < 0) {
-        u->flags = USBDEVFS_URB_ISO_ASAP;     /* 第一个包让内核给起点 */
+    if (g_asap || g_next_frame < 0) {
+        /* 让内核自己排帧号：它会紧接上一包往后排，手里就会常备几包数据。
+           以前自己算 start_frame，一旦与主控帧号错位，URB 会被判成"帧已过"，
+           提交即完成 —— 在途长期是 0，听感就是每隔十几秒卡几次。 */
+        u->flags = USBDEVFS_URB_ISO_ASAP;
     } else {
         u->flags = 0;
         u->start_frame = g_next_frame & 0x7FF;
@@ -643,6 +815,20 @@ int main(int argc, char **argv)
     if ((s = get_opt(argc, argv, "--uac")))      g_uac2     = (atoi(s) == 2);
     if ((s = get_opt(argc, argv, "--has-vol")))  g_has_vol  = atoi(s);
     if ((s = get_opt(argc, argv, "--force")))    g_force    = atoi(s);
+    if ((s = get_opt(argc, argv, "--soft-vol"))) g_force_soft = atoi(s);
+    if ((s = get_opt(argc, argv, "--no-clock"))) g_no_clock = atoi(s);
+    if ((s = get_opt(argc, argv, "--clock-first"))) g_clock_first = atoi(s);
+    if ((s = get_opt(argc, argv, "--uac1-clock"))) g_uac1_clock = atoi(s);
+    if ((s = get_opt(argc, argv, "--clock-sel"))) g_clock_sel = atoi(s);
+    if ((s = get_opt(argc, argv, "--settle"))) g_settle_ms = atoi(s);
+    if ((s = get_opt(argc, argv, "--clock-iface"))) g_clock_iface = atoi(s);
+    if ((s = get_opt(argc, argv, "--asap"))) g_asap = atoi(s);
+    if ((s = get_opt(argc, argv, "--hw-vol-blind"))) g_hw_blind = atoi(s);
+    if ((s = get_opt(argc, argv, "--micro"))) g_denom = atoi(s) ? 8000 : 1000;
+    if ((s = get_opt(argc, argv, "--denom"))) {
+        int d = atoi(s);
+        if (d >= 1000 && d <= 8000) g_denom = d;
+    }
     if (!g_force) {
         const char *f = getenv("USBSINK_FORCE");   /* 参数没传到时的兜底 */
         if (f && *f && atoi(f)) g_force = 1;
@@ -658,6 +844,9 @@ int main(int argc, char **argv)
         }
     }
     if ((s = get_opt(argc, argv, "--watch-pid"))) g_watch_pid = atoi(s);
+    if ((s = get_opt(argc, argv, "--lead")))      g_lead_ms  = atof(s);
+    if (g_lead_ms < 0) g_lead_ms = 0;
+    if (g_lead_ms > 200) g_lead_ms = 200;
     if ((s = get_opt(argc, argv, "--alt16")))    g_alt_map[2] = atoi(s);
     if ((s = get_opt(argc, argv, "--alt24")))    g_alt_map[3] = atoi(s);
     if ((s = get_opt(argc, argv, "--alt32")))    g_alt_map[4] = atoi(s);
@@ -703,6 +892,7 @@ int main(int argc, char **argv)
                g_alt_map[2], g_mps_map[2], g_alt_map[3], g_mps_map[3],
                g_alt_map[4], g_mps_map[4]);
         printf("play: rate=%d bits=%d ch=%d bytes=%d\n", g_rate, g_bytes * 8, g_ch, g_bytes);
+        printf("buf: urb=%d frames=%d lead=%.1fms\n", g_nurbs, g_fs, g_lead_ms);
         printf("force=%d ifaces=%d[", g_force, g_nif);
         for (int i = 0; i < g_nif; i++) printf("%s%d", i ? "," : "", g_iflist[i]);
         printf("] watch_pid=%d\n", g_watch_pid);
@@ -732,26 +922,17 @@ int main(int argc, char **argv)
         fprintf(stderr, "[看门狗] 监视播放器进程 %d\n", g_watch_pid);
 
     int r = claim_iface();
-    if (r > 0) return 7;          /* 被占用且未强制：交给播放器回退系统输出 */
+    if (r > 0) {
+        fprintf(stderr, "[占用] 接口 %d 正被系统/其他应用使用（AudioFlinger 或别的播放器）\n",
+                g_iface);
+        fprintf(stderr, "[占用] 想让独占成功：先暂停/关闭其它播放器，然后重试\n");
+        return 7;
+    }
     if (r < 0) {
         fprintf(stderr, "[错误] claim 接口 %d 失败: %s\n", g_iface, strerror(-r));
         return 7;
     }
     fprintf(stderr, "[信息] 接口 %d 已独占\n", g_iface);
-
-    int cur = clock_get_cur();
-    if (cur > 0) fprintf(stderr, "[信息] 原采样率 %d Hz\n", cur);
-    r = clock_set_cur((uint32_t)g_rate);
-    if (r < 0) fprintf(stderr, "[警告] 设置采样率失败: %s\n", strerror(-r));
-    cur = clock_get_cur();
-    fprintf(stderr, "[信息] 采样率 = %d Hz（设备读回 %d）\n", g_rate, cur);
-    /* 设备不接受这个采样率的话，宁可明确报错让播放器回退，也不要变速播放 */
-    if (cur > 0 && cur != g_rate) {
-        fprintf(stderr, "[错误] 设备不接受 %d Hz（实际是 %d Hz），已放弃独占输出\n",
-                g_rate, cur);
-        release_iface();
-        return 6;
-    }
 
     g_alt = (g_bytes >= 2 && g_bytes <= 4) ? g_alt_map[g_bytes] : -1;
     if (g_alt < 0) {
@@ -760,12 +941,66 @@ int main(int argc, char **argv)
         return 4;
     }
     if (set_alt(g_alt) < 0) {
-        fprintf(stderr, "[错误] 切 alt %d 失败: %s\n", g_alt, strerror(errno));
+        int e = errno;
+        fprintf(stderr, "[错误] 切 alt %d 失败: %s\n", g_alt, strerror(e));
+        if (e == EBUSY)
+            fprintf(stderr, "[占用] 接口被占用：先暂停其它播放器/系统音频再试\n");
         release_iface();
         return 4;
     }
     fprintf(stderr, "[信息] alt %d 已激活（%d bit / %d ch / %d Hz 等时流）\n",
             g_alt, g_bytes * 8, g_ch, g_rate);
+
+    /* 顺序按设备厂商惯用做法：先激活 alt，再设采样率。
+       反过来的话，类请求可能打在未激活的 alt 上被 STALL。 */
+    if (g_clock <= 0) {
+        fprintf(stderr, "[信息] 这台设备没有报告时钟源，保持它自己的时钟（按 %d Hz 送）\n",
+                g_rate);
+        goto skip_clock;
+    }
+    if (g_clock_first) {
+        int rr = g_uac1_clock ? clock_set_cur_uac1((uint32_t)g_rate)
+                              : clock_set_cur((uint32_t)g_rate);
+        fprintf(stderr, "[实验] 切 alt 之前先设时钟 %d Hz -> %s\n",
+                g_rate, rr < 0 ? strerror(-rr) : "ACK");
+    }
+    if (!g_no_clock && !g_clock_first) {
+        if (g_clock_sel > 0) {
+            uint8_t selb = (uint8_t)g_clock_sel;
+            int rs = usb_control(0x21, 0x01, 0x0A00, uac2_index_if(g_clock, g_clock_iface), &selb, 1, 1000);
+            fprintf(stderr, "[实验] 先写 CLOCK_SELECTOR=%d -> %s\n",
+                    g_clock_sel, rs < 0 ? strerror(-rs) : "ACK");
+        }
+        int cur0 = clock_get_cur();
+        if (cur0 > 0) fprintf(stderr, "[信息] 原采样率 %d Hz\n", cur0);
+        int rr = g_uac1_clock ? clock_set_cur_uac1((uint32_t)g_rate)
+                              : clock_set_cur((uint32_t)g_rate);
+        if (rr < 0)
+            fprintf(stderr, "[警告] 设置采样率失败: %s（保持设备当前时钟）\n",
+                    strerror(-rr));
+        int cur1 = clock_get_cur();
+        if (cur1 > 0)
+            fprintf(stderr, "[信息] 采样率 = %d Hz（设备读回 %d）\n", g_rate, cur1);
+        else if (rr >= 0)
+            fprintf(stderr, "[信息] 采样率已设为 %d Hz（设备回了 ACK，但不支持读回校验）\n", g_rate);
+        else
+            fprintf(stderr, "[警告] 采样率没设上、也读不回（GET_CUR 失败），设备实际时钟未知\n");
+        /* 设备明说不支持 -> 交回播放器决定（不在这里硬错，避免整条链路死掉） */
+        if (cur1 > 0 && cur1 != g_rate)
+            fprintf(stderr, "[警告] 设备实际时钟 %d Hz 与发送速率 %d Hz 不一致，"
+                            "可能有轻微变速\n", cur1, g_rate);
+    } else if (g_no_clock) {
+        fprintf(stderr, "[实验] 跳过采样率设置，按设备当前时钟发 %d Hz\n", g_rate);
+    }
+skip_clock:;
+
+    fprintf(stderr, "[参数] urb=%d frames=%d lead=%.1fms rate=%d bits=%d\n",
+            g_nurbs, g_fs, g_lead_ms, g_rate, g_bytes * 8);
+
+    if (g_settle_ms > 0) {
+        fprintf(stderr, "[实验] 设完采样率后等 %d ms 让设备重锁\n", g_settle_ms);
+        usleep((useconds_t)g_settle_ms * 1000);
+    }
 
     /* --ctl 控制 FIFO 路径，--vol 初始硬件音量百分比 */
     const char *ctl_path = NULL;
@@ -781,7 +1016,11 @@ int main(int argc, char **argv)
     }
 
     /* 硬件音量：先读范围，再设初始值 */
-    if (!g_has_vol) {
+    if (g_vol_unit <= 0) {
+        g_has_vol = 0;
+        fprintf(stderr, "[音量] 设备没有报告音量单元，走软件音量\n");
+        r = -1;
+    } else if (!g_has_vol) {
         fprintf(stderr, "[音量] 描述符里 Feature Unit 没有音量控制，改用软件音量\n");
         r = -1;
     } else {
@@ -793,8 +1032,24 @@ int main(int argc, char **argv)
                 g_vol_min, g_vol_max, g_vol_min / 256.0, g_vol_max / 256.0, cur_vol);
         if (volume_set_pct(g_vol_pct) == 0)
             fprintf(stderr, "[音量] 已设为 %d%%\n", g_vol_pct);
+    } else if (!g_force_soft && g_has_vol && g_hw_blind) {
+        /* 设备不支持 GET_RANGE（只写），但 SET_CUR 可能是有效的。
+           按 UAC2 最常见的范围 -128~0 dB、步进 1/256 dB 盲写一次。 */
+        /* 假定范围 -60~0 dB：40% 约 -28 dB，既压得住又不至于听不见 */
+        g_vol_min = -40 * 256; g_vol_max = 0; g_vol_res = 256; g_vol_ok = 1;
+        if (volume_set_pct(g_vol_pct) == 0)
+            fprintf(stderr, "[音量] 硬件音量可用（只写模式，按 -40~0 dB 假定范围）\n");
+        else {
+            g_vol_ok = 0;
+            r = -1;
+            fprintf(stderr, "[音量] 硬件音量写不进去（%s），改用软件音量\n", strerror(errno));
+        }
     } else {
-        fprintf(stderr, "[音量] 设备未提供硬件音量控制（%s），请用软件音量\n", strerror(-r));
+        fprintf(stderr, "[音量] 设备未提供硬件音量控制（%s），改用软件音量\n", strerror(-r));
+    }
+    if (g_force_soft || r != 0) {
+        soft_vol_set(g_vol_pct);
+        fprintf(stderr, "[音量] 软件音量 %d%%（播放中可实时调整）\n", g_soft_vol);
     }
     if (ctl_path) {
         g_ctl_fd = open(ctl_path, O_RDWR | O_NONBLOCK);
@@ -892,6 +1147,13 @@ int main(int argc, char **argv)
             if (done->usercontext) ((urb_slot_t *)done->usercontext)->busy = 0;
             if (g_next_frame < 0 && done->number_of_packets > 0)
                 g_next_frame = (done->start_frame + done->number_of_packets) & 0x7FF;
+            /* 逐包检查：等时包里被内核判失败的帧，就是听感上的"顿一下"。
+               以前只统计 URB 级别的 status，漏掉了真正丢的帧。 */
+            for (int k = 0; k < done->number_of_packets; k++) {
+                if (done->iso_frame_desc[k].status != 0) g_frame_errors++;
+                if (done->iso_frame_desc[k].actual_length != done->iso_frame_desc[k].length)
+                    g_frame_errors++;
+            }
             if (done->status < 0 || done->error_count > 0) {
                 iso_errors++;
                 if (iso_errors <= 5)
@@ -928,10 +1190,33 @@ int main(int argc, char **argv)
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
         double el = (now_ts.tv_sec - t0.tv_sec) + (now_ts.tv_nsec - t0.tv_nsec) / 1e9;
         if (el - last_stat >= 1.0) {
+            /* 自愈：丢帧/欠载突然增多，通常是有别的程序（AudioFlinger、音量键、
+               其它播放器）动过这块声卡，把 alt 或时钟改了。重新激活一次。 */
+            static unsigned long last_bad = 0;
+            unsigned long bad = g_frame_errors + g_underrun_packets;
+            if (bad > last_bad + 2) {
+                fprintf(stderr, "[自愈] 检测到新增丢帧/欠载 %lu，重新激活 alt 与采样率\n",
+                        bad - last_bad);
+                set_alt(g_alt);
+                clock_set_cur((uint32_t)g_rate);
+            }
+            last_bad = bad;
             last_stat = el;
-            fprintf(stderr, "[状态] %.1fs 已送 %.1f KB / 欠载包 %lu / 异常 %lu / 在途 %d / 帧错 %d\n",
-                    el, g_bytes_sent / 1024.0, g_underrun_packets, iso_errors,
-                    inflight, g_frame_errors);
+            {
+                double fps = 0.0;
+                if (el > 0.2 && g_ch > 0 && g_bytes > 0)
+                    fps = (double)g_bytes_sent / ((double)g_ch * g_bytes) / el;
+                fprintf(stderr, "[状态] %.1fs 已送 %.1f KB / %.0f 帧每秒(目标 %d) / 欠载包 %lu / "
+                                "异常 %lu / 在途 %d / 帧错 %d%s\n",
+                        el, g_bytes_sent / 1024.0, fps, g_rate, g_underrun_packets,
+                        iso_errors, inflight, g_frame_errors,
+                        (g_soft_vol >= 0) ? " / 软件音量" : "");
+                fprintf(stderr, "       提前 %.1f ms（正=领先实时） / 粒度 %d Hz\n",
+                        (double)(g_submitted - packets_due()) * 1000.0 / (double)g_denom,
+                        g_denom);
+                fprintf(stderr, "       电平 %.1f dBFS  音量 %d%%  增益 %.3f\n",
+                        g_last_rms, (g_soft_vol >= 0) ? g_soft_vol : g_vol_pct, g_soft_gain);
+            }
         }
         if (seconds > 0 && el >= seconds) break;
     }

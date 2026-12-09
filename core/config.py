@@ -34,6 +34,10 @@ FFPROBE_PATH = _first_existing([
 
 AUDIO_EXTENSIONS = {'.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.wma', '.opus'}
 
+# 视频扩展名（只有减量扫描的 -v 开关会用到；默认完全不碰视频）
+VIDEO_EXTENSIONS = {'.mp4', '.mkv', '.avi', '.webm', '.mov', '.flv', '.ts',
+                    '.m4v', '.3gp', '.wmv', '.mpg', '.mpeg', '.rmvb'}
+
 
 def check_environment():
     """检查播放依赖，返回 (ok, errors, warnings)。

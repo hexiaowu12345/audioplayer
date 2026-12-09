@@ -1,0 +1,217 @@
+/* usbprobe.c - USB 音频设备探针（Termux / 无 root / usbfs fd 方式）
+ *
+ * 用法：
+ *   termux-usb -r -E -e ./usbprobe /dev/bus/usb/001/002      # fd 走环境变量 TERMUX_USB_FD
+ *   termux-usb -r -e ./usbprobe /dev/bus/usb/001/002         # fd 走 argv[1]
+ *   ./usbprobe 12                                          # 直接把 fd 号当参数
+ *
+ * 输出内容：设备/配置/接口/音频流(alt setting)/端点/USB Audio 类描述符解析
+ * 只做读取与一次 claim 测试，不传输数据，不改设备状态。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <libusb-1.0/libusb.h>
+
+static void hexdump(const unsigned char *p, int len, const char *tag)
+{
+    printf("  %s (%d 字节):", tag, len);
+    for (int i = 0; i < len; i++) {
+        if (i % 16 == 0) printf("\n    ");
+        printf("%02x ", p[i]);
+    }
+    printf("\n");
+}
+
+static int parse_ac_header(const unsigned char *d)   /* subtype 0x01 AC header */
+{
+    int adc = d[4] | (d[5] << 8);
+    printf("      音频控制头: bcdADC=%04x  wTotalLength=%d  InCollection=%d\n",
+           adc, d[7] | (d[8] << 8), d[9]);
+    for (int i = 0; i < d[9] && 10 + i < d[0]; i++)
+        printf("        关联流接口号: %d\n", d[10 + i]);
+    return 0;
+}
+
+static int parse_as_general(const unsigned char *d)  /* subtype 0x01 AS general */
+{
+    printf("      AS通用: bTerminalLink=%d bDelay=%d wFormatTag=0x%04x\n",
+           d[4], d[5], d[6] | (d[7] << 8));
+    return 0;
+}
+
+static int parse_format_type1(const unsigned char *d)
+{
+    int ch = d[4], sub = d[5], bits = d[6], ntype = d[7];
+    printf("      格式TypeI: 声道=%d 子帧字节=%d 位深=%d 采样率个数=%d\n",
+           ch, sub, bits, ntype);
+    if (ntype == 0) {
+        int lo = d[8] | (d[9] << 8) | (d[10] << 16);
+        int hi = d[11] | (d[12] << 8) | (d[13] << 16);
+        printf("        连续范围: %d ~ %d Hz\n", lo, hi);
+    } else {
+        printf("        采样率:");
+        for (int i = 0; i < ntype; i++) {
+            const unsigned char *f = d + 8 + i * 3;
+            printf(" %d", f[0] | (f[1] << 8) | (f[2] << 16));
+        }
+        printf("\n");
+    }
+    return 0;
+}
+
+static void dump_uac(const unsigned char *cfg, int len)
+{
+    int i = 0;
+    int cur_if = -1, cur_alt = -1, cur_ms = 0, cur_int = 0;
+    while (i + 2 <= len) {
+        int bl = cfg[i], bt = cfg[i + 1];
+        if (bl < 2 || i + bl > len) break;
+        const unsigned char *d = cfg + i;
+
+        if (bt == 0x04 && bl >= 9) {                 /* INTERFACE */
+            cur_if  = d[2];
+            cur_alt = d[3];
+            cur_ms  = 0;
+            cur_int = 0;
+            printf("  接口 %d alt %d  端点数=%d  类=%02x/%02x/%02x\n",
+                   cur_if, cur_alt, d[4], d[5], d[6], d[7]);
+            if (d[5] == 0x01) printf("      -> 音频控制接口(AC)\n");
+            if (d[5] == 0x02) printf("      -> 音频流接口(AS)\n");
+        } else if (bt == 0x24 && bl >= 3) {          /* CS_INTERFACE */
+            int st = d[2];
+            printf("    [CS_INTERFACE 子类型 0x%02x]\n", st);
+            if (st == 0x01 && cur_if >= 0) {
+                if (bl >= 10) parse_ac_header(d);
+                else parse_as_general(d);
+            } else if (st == 0x02 && bl >= 8) {
+                parse_format_type1(d);
+            } else {
+                hexdump(d, bl, "原始");
+            }
+        } else if (bt == 0x05 && bl >= 7) {          /* ENDPOINT */
+            int attr = d[3];
+            int mps  = d[4] | (d[5] << 8);
+            cur_ms  = mps;
+            cur_int = d[6];
+            printf("    端点 0x%02x 属性=0x%02x(%s, 同步=%d, 用途=%d) "
+                   "最大包=%d 间隔=%d\n",
+                   d[2], attr,
+                   (attr & 0x03) == 1 ? "等时" : ((attr & 0x03) == 2 ? "批量" : "控制/中断"),
+                   (attr >> 2) & 3, (attr >> 4) & 3, mps, d[6]);
+        } else if (bt == 0x25 && bl >= 4) {          /* CS_ENDPOINT */
+            printf("    [CS_ENDPOINT 属性=0x%02x] 最大包=%d 间隔=%d\n",
+                   d[2], cur_ms, cur_int);
+        }
+        i += bl;
+    }
+}
+
+/* 试探端点支持的当前采样率（UAC1: 0x81 GET_CUR，UAC2 布局不同，失败无所谓） */
+static void try_get_rate(libusb_device_handle *h, int ep, int uac2)
+{
+    unsigned char buf[4];
+    uint8_t rt = LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_ENDPOINT;
+    int r = libusb_control_transfer(h, rt, 0x81, 0x0100 /* SAM_FREQ_CONTROL */,
+                                    ep, buf, uac2 ? 4 : 3, 1000);
+    if (r >= 3) {
+        unsigned v = uac2 ? (buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24))
+                          : (buf[0] | (buf[1] << 8) | (buf[2] << 16));
+        printf("    端点 0x%02x 当前采样率 = %u Hz\n", ep, v);
+    } else {
+        printf("    端点 0x%02x 读采样率失败: %s\n", ep, libusb_error_name(r));
+    }
+}
+
+int main(int argc, char **argv)
+{
+    int fd = -1;
+    const char *e = getenv("TERMUX_USB_FD");
+    if (e && *e) fd = atoi(e);
+    else if (argc > 1) fd = atoi(argv[1]);
+
+    if (fd < 0) {
+        fprintf(stderr, "用法: termux-usb -r -E -e %s /dev/bus/usb/XXX/YYY\n", argv[0]);
+        fprintf(stderr, "未拿到设备 fd（TERMUX_USB_FD / argv[1]）\n");
+        return 1;
+    }
+    printf("=== USB 音频探针 ===\n拿到 fd = %d\n", fd);
+
+    libusb_context *ctx = NULL;
+    if (libusb_init(&ctx) < 0) { fprintf(stderr, "libusb_init 失败\n"); return 2; }
+
+    libusb_device_handle *h = NULL;
+    int r = libusb_wrap_sys_device(ctx, (intptr_t)fd, &h);
+    if (r < 0) {
+        fprintf(stderr, "libusb_wrap_sys_device 失败: %s (%d)\n", libusb_error_name(r), r);
+        return 3;
+    }
+    libusb_set_auto_detach_kernel_driver(h, 1);
+
+    libusb_device *dev = libusb_get_device(h);
+    struct libusb_device_descriptor dd;
+    libusb_get_device_descriptor(dev, &dd);
+    printf("总线 %d 地址 %d  VID:PID = %04x:%04x  bcdUSB=%04x  类=%02x/%02x\n",
+           libusb_get_bus_number(dev), libusb_get_device_address(dev),
+           dd.idVendor, dd.idProduct, dd.bcdUSB, dd.bDeviceClass, dd.bDeviceSubClass);
+
+    unsigned char s[256];
+    if (libusb_get_string_descriptor_ascii(h, dd.iManufacturer, s, sizeof s) > 0)
+        printf("厂商: %s\n", s);
+    if (libusb_get_string_descriptor_ascii(h, dd.iProduct, s, sizeof s) > 0)
+        printf("产品: %s\n", s);
+    if (libusb_get_string_descriptor_ascii(h, dd.iSerialNumber, s, sizeof s) > 0)
+        printf("序列号: %s\n", s);
+
+    for (int ci = 0; ci < dd.bNumConfigurations; ci++) {
+        struct libusb_config_descriptor *cd = NULL;
+        if (libusb_get_config_descriptor(dev, ci, &cd) != 0) continue;
+        int total = cd->wTotalLength;
+        unsigned char *raw = malloc(total);
+        int got = libusb_get_descriptor(h, 0x02, cd->bConfigurationValue, raw, total);
+        printf("\n--- 配置 %d (值=%d, 接口数=%d, wTotalLength=%d, 读到=%d) ---\n",
+               ci, cd->bConfigurationValue, cd->bNumInterfaces, total, got);
+        if (got > 0) {
+            hexdump(raw, got, "原始配置描述符");
+            dump_uac(raw, got);
+        }
+        free(raw);
+        libusb_free_config_descriptor(cd);
+    }
+
+    /* claim 测试：找到第一个音频流端点，切到最大 alt setting 再读采样率 */
+    int claimed = -1;
+    for (int i = 0; i < 8; i++) {
+        r = libusb_claim_interface(h, i);
+        if (r == 0) { claimed = i; printf("\n[claim] 接口 %d 独占成功 -> 内核 snd-usb-audio 已让出\n", i); break; }
+    }
+    if (claimed < 0) printf("\n[claim] 全部接口 claim 失败（可能被占用或权限不足）\n");
+
+    if (claimed >= 0) {
+        struct libusb_config_descriptor *cd = NULL;
+        if (libusb_get_active_config_descriptor(dev, &cd) == 0) {
+            for (int i = 0; i < cd->bNumInterfaces; i++) {
+                const struct libusb_interface *it = &cd->interface[i];
+                for (int a = 0; a < it->num_altsetting; a++) {
+                    const struct libusb_interface_descriptor *id = &it->altsetting[a];
+                    if (id->bNumEndpoints == 0) continue;
+                    int ep = id->endpoint[0].bEndpointAddress;
+                    if (!(ep & 0x80)) continue;
+                    libusb_set_interface_alt_setting(h, id->bInterfaceNumber, id->bAlternateSetting);
+                    printf("  [alt] 接口 %d alt %d 端点 0x%02x 包大小=%d 间隔=%d\n",
+                           id->bInterfaceNumber, id->bAlternateSetting, ep,
+                           id->endpoint[0].wMaxPacketSize, id->endpoint[0].bInterval);
+                    try_get_rate(h, ep, dd.bcdUSB >= 0x0200);
+                    libusb_set_interface_alt_setting(h, id->bInterfaceNumber, 0);
+                }
+            }
+            libusb_free_config_descriptor(cd);
+        }
+        libusb_release_interface(h, claimed);
+    }
+
+    libusb_close(h);
+    libusb_exit(ctx);
+    printf("\n=== 探针结束 ===\n");
+    return 0;
+}

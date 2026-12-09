@@ -71,580 +71,6 @@
   - 歌单：新建 / 添加 / 去重 / 移除 / 重命名 / 删除 / 播放 全部通过
 
 
-========== 播放器改进清单（2026-11-17 追加） ==========
-
-[新] 10. USB 独占输出（无 root，termux-usb + usbfs 等时流）
-  背景：本机没有 root，/dev/snd 和 /proc/asound 都读不到，
-        之前 usb on 走的 ALSA 直通（usbaudio.py）在这台机器上根本用不了。
-  新链路（全部由播放器自己发起）：
-    ffmpeg 解码裸 PCM  ──管道──▶  usbsink  ──usbfs 等时 URB──▶  CX31993+MAX97220
-                                    ▲
-                termux-usb -r -E -e usbsink-launch /dev/bus/usb/001/002
-                                    │
-                        Android 弹「允许 termux 访问 CX31993+MAX97220 吗」
-                                    │  你点【确定】
-                                    ▼
-                        usbsink 拿到设备 fd → CLAIMINTERFACE
-                        （内核 snd-usb-audio 让出接口 → 真独占，数据不进 AudioFlinger）
-
-  实测设备信息（usbprobe 抓的描述符，2026-11-17）：
-    VID:PID = 06cb:1594  "CX31993+MAX97220"  USB 2.0 / UAC2
-    音频控制接口 = 0，时钟源 ClockID = 0x09（内部可编程）
-    播放流接口 = 1，播放端点 = 0x01（等时 OUT，synchronous）
-      alt1 = 16bit（单包 192 字节/ms）
-      alt2 = 24bit（单包 288 字节/ms）
-      alt3 = 32bit（单包 384 字节/ms）
-    => 单包上限决定了 24bit 最高约 48 kHz；位深按源文件选，不无谓升位深。
-    另有接口 2（录音，端点 0x81）和接口 3（HID 按键，端点 0x83），暂不使用。
-
-  新增文件：
-    tools/usbprobe.c    描述符探针（只读，不改设备状态）
-    tools/usbsink.c     独占输出进程：claim → 设时钟采样率 → 等时 URB 送 PCM
-    tools/build.sh      编译到 ~/audioplayer_usb/bin（/sdcard 是 noexec，不能就地执行）
-    tools/usbtest.sh    硬件自测：直接放 3 秒正弦波
-    utils/usbdac.py     播放器侧封装（申请权限 / 选格式 / ffmpeg+usbsink 一根管子）
-
-  细节处理：
-    - 44.1k 不是 1ms 的整数倍：按 44/45 帧交替分帧（0.001 累加器），不重采样。
-    - 暂停走 SIGUSR1 → 切 alt 0 真正断流（不是憋着不发包）；
-      续播 SIGUSR2 → 重新开流，支持无缝续播。
-    - 退出时 set alt 0 + RELEASEINTERFACE，把接口交还内核驱动，
-      否则拔插前系统音频会是哑的。
-    - 起播前先攒 1/4 缓冲再开闸，避免第一包补静音造成爆音。
-    - USB 起不来（没插/没授权/没编译）自动回退 mpv，不影响正常听歌。
-
-  用法：
-    bash tools/build.sh                 # 编译
-    usb                                 # 看状态
-    usb on                              # 弹窗授权并开启（点确定）
-    usb off                             # 回退系统输出
-    usb probe                           # 只读探测时钟支持范围
-    bash tools/usbtest.sh 48000 24 3    # 不经播放器，直接放正弦波自测
-
-
-========== 播放器改进清单（2026-11-17 第二批） ==========
-
-[新] 11. 极致完美输出（perfect / pure / hifi）
-  一次输入开启，再输入关闭，状态存进 progress.json，下次启动依然有效。
-  开启后的行为：
-    采样率  强制用音频文件自己的采样率 —— 绝不重采样，比特率也就等于源比特率
-    精度    内部 float32 计算，送出 32 bit（alt3），中途不截断、不抖动
-    处理    不加 EQ、不做动态、不做响度归一、不混音，解出来是什么就送什么
-    位深    设备端点单包容量不够时逐级降 32 -> 24 -> 16 并明确提示
-            实测这枚小尾巴 alt 上限：16bit 192B/ms、24bit 288、32bit 384
-            => 48kHz 是它的天花板；88.2k/96k 会提示“无法零处理输出”并降到 48k
-  关闭后（普通独占）：位深跟源文件走（16 位就走 16 位 alt），超范围回落 48kHz。
-
-[新] 12. 音量：硬件音量（50 刻度）与软件音量可切换
-  vol            查看当前音量与方式
-  vol 60        设为 60%（自动对齐到 2% 一格，共 50 格）
-  vol + / vol - 一格一格调（每格 2%）
-  vol hw        用硬件音量：UAC2 Feature Unit（unit 2，channel 0）SET_CUR，
-                0 dB 在顶端，按 1/256 dB 线性映射到 -60 dB，0% 时顺带 mute。
-                走控制 FIFO 实时改，播放中立刻生效，且零软件衰减不损精度。
-  vol sw        用软件音量：ffmpeg volume 滤镜，float 计算，按平方曲线（等响）
-                优点：一定能用、能小数级微调；缺点：极致完美输出下也算一次处理，
-                且改音量要等下一首才生效。
-  实际硬件是否支持硬件音量，usbsink 启动时会 GET_RANGE 探测并写进日志，
-  不支持会提示自动建议 vol sw。
-
-[新] 13. 状态持久化 + 启动自动申请 + 关闭释放
-  以前设置存在 usb_exclusive.json，现在统一写进 progress.json 的 settings 段：
-    usb_exclusive / usb_device / perfect_output / volume_mode / volume_step
-  save_progress() 改成读-改-写，不会再把手动开的设置冲掉。
-  启动规则（按需求）：
-    上次关了          -> 什么都不做
-    开着但没插小尾巴  -> 不弹窗，只提示；插上后播放时自动申请
-    开着且插着        -> 立刻确认授权（授权过一次就不再弹）
-  usb off 时如果正在独占播放，会先停止播放让 usbsink 退出 ——
-  usbsink 退出前一定 set alt 0 + RELEASEINTERFACE，
-  snd-usb-audio 重新接管，AudioFlinger 立刻能正常出声。
-
-  控制链路补充：
-    暂停 SIGUSR1 -> set alt 0 真正断流；续播 SIGUSR2 -> 重新开流（无缝）
-    音量 FIFO：播放器在 $TMPDIR 建 usbsink_<pid>.ctl，写 'V'+百分比，
-    usbsink 在主循环和暂停等待里都会 poll 它（O_RDWR|O_NONBLOCK，不阻塞）
-
-
-========== 播放器改进清单（2026-11-17 第三批：兼容性 A+B） ==========
-
-[新] 14. 拓扑自动解析（A）—— 从"只认这一枚尾巴"变成"任意 UAC1/UAC2 尾巴"
-  以前 usbsink.c 里把 ClockID=9、流接口=1、端点 0x01、FeatureUnit=2、
-  alt 包长 192/288/384 全写死了，换设备就废。
-  现在：
-    tools/usbprobe.c 重写成真正的描述符解析器，输出一行 JSON：
-      vid/pid/manufacturer/product/uac2
-      ac_iface/as_iface/ep_out/clock_id/unit_id/has_volume/capture_iface
-      alts: [{alt, bytes, bits, mps, interval}]  —— 16/24/32bit 各自对应哪个 alt
-    解析要点：
-      · 靠 bInterfaceProtocol=0x20 或 AC header 的 bcdADC>=0x0200 判 UAC1/UAC2
-      · UAC2 的 FORMAT_TYPE_I 与 UAC1 的字段偏移不同，分别取 subslot/bits
-      · 只认"等时 OUT 端点所在的 AS 接口"，录音接口(IN 端点)单独标记不用
-      · 音量能力看 Feature Unit 的 bmaControls[0] 的 D1(Volume) 位
-    usbprobe 还有两个额外模式：
-      json       只吐 JSON（播放器用）
-      parse-hex  离线解析：把十六进制描述符喂进去就能验证解析器（不需要设备）
-  播放器侧：探测结果缓存在 usb_devices.json（profiles: vid:pid -> 拓扑，paths: 路径 -> vid:pid），
-    没探测过的设备用内置兜底档案（就是这台 CX31993+MAX97220 的实测值），
-    所以"没探测也能用、探测了就精确"。
-  向下传递：拓扑变成 usbsink 的命令行参数（环境变量 USBSINK_TOPO 经启动器转发）：
-    --ac-iface --as-iface --ep --clock --unit --uac --has-vol
-    --alt16 --alt24 --alt32 --mps16 --mps24 --mps32
-  usbsink 同时支持两种采样率控制：
-    UAC2：AC 接口类请求打到时钟源实体（CS 0x01 SET_CUR / GET_CUR / GET_RANGE，4 字节）
-    UAC1：端点上的 SAMPLING_FREQ 请求（0x22/0xA2，wIndex=端点，3 字节）
-  验证方式（离线，不需要插设备）：
-    ./usbprobe parse-hex < 描述符dump.txt
-    本机实测输出与写死值完全一致：ac_iface=0 as_iface=1 ep=0x01 clock=9
-    unit=2 has_volume=true alts=16bit(192)/24bit(288)/32bit(384)，UAC2
-  另外 usbsink 加了 topo 自检模式（不需要设备也能回显解析结果）：
-    usbsink topo --ac-iface 0 --as-iface 2 --ep 0x03 --clock 41 ...
-
-[新] 15. 多设备白名单（B）
-  新指令（与 usb 同级）：
-    usblist (usbdev)          列出所有设备 + 已缓存身份 + 标出当前选中
-    usbuse <编号|VID:PID|路径> 指定用哪个设备（写入 progress.json 的 usb_device/usb_vidpid）
-  选设备优先级（utils/usbdac.pick_device）：
-    1) 调用方指定路径  2) 上次用的路径  3) 上次用的 VID:PID 现在挂哪个口  4) 唯一设备
-    —— 所以拔了插到别的口、或另一个口插了别的东西，照样能找回原来那枚尾巴
-  usb on 也会按白名单选，不再无脑取第一个。
-
-[兼容性收尾]
-  · sys.platform 在这台 Termux 上其实是 android（不是 linux），平台判定已修
-  · 无 termux-usb / 无 mkfifo / 无 SIGUSR1/2 的环境：能力检测降级，
-    命令给明确提示，起播 1 秒自检失败自动回退 mpv
-  · progress.json 三种情况都测过：老格式(只有 file/position)、带 settings、
-    内容损坏 —— 都能读、都能写回干净结构
-  · 设备不接受某采样率 -> usbsink 返回 6 退出（宁可回退也不变速错放）
-
-
-========== 播放器改进清单（2026-11-17 第四批：三平台共存） ==========
-
-[新] 16. Windows / 桌面 Linux / Termux 共存
-  结论：能共存。约定是「主体功能三平台一致，USB 独占只在 Termux 生效」。
-
-  分层：
-    与平台无关（三边都跑）
-      core/（扫描、元数据、播放控制、引擎、命令行）
-      module/（播放控制、歌单、系统指令、帮助）
-      strings/ utils/storage.py utils/formatter.py utils/playlists.py
-    平台相关，缺失即降级
-      utils/usbdac.py    Termux 专有，缺 termux-usb 就整体失效但不报错
-      utils/usbaudio.py  老的 root+ALSA 方案，留着但默认不用
-      utils/compat.py    新增：兼容性自检（报告 + 降级模拟）
-      tools/*.c          Termux 才能编译（/sdcard 还是 noexec，必须编译到 $HOME）
-
-  这次为此做的改动：
-    1) get_forced_device() 加了"平台闸门"should_try_usb()
-       平台不支持时只提示一次，不再每首歌刷一遍"回退系统输出"
-    2) run.py 默认音乐目录三分支
-       Windows -> C:\music
-       Termux/Android -> /sdcard/下载、/sdcard/qqmusic、/sdcard/我的文件
-       桌面 Linux/macOS -> ~/Music、~/音乐、~/Downloads
-    3) 扫描缓存跨平台筛一遍
-       缓存是从别的系统/设备带来的路径时：存活 <80% 自动重新扫描，
-       存活 >=80% 就只跳过失效的那几首（实测 125 首里 80 首还在 -> 重扫成 90 首）
-    4) 缺失文件不再返回假元数据
-       get_audio_metadata() 对不存在的路径返回 None，走"跳过该曲"分支，
-       而不是先打一行"正在播放"再播失败
-    5) 平台能力集中声明（utils/usbdac.py 顶部）
-       IS_WINDOWS / IS_ANDROID / HAS_TERMUX_USB / HAS_MKFIFO / _SIG_PAUSE...
-       缺信号、缺 mkfifo、缺 termux-usb 全部优雅退化
-
-  新增自检入口（两条等价）：
-    python tools/compat_check.py     命令行跑
-    compat                           播放器内跑（sys 分类，别名"兼容"）
-  报告内容：操作系统 / Python / 独占可用性 / termux-usb / 工具编译 / mkfifo /
-            信号 / 播放器 / ffprobe / mutagen / progress.json
-            + 5 项降级模拟（无 termux-usb、无 mkfifo、无 SIGUSR、跨平台残留路径、无拓扑缓存）
-
-  当前自检结果（本机 Termux）：全部 ✔，结论"三平台可以共存"。
-
-  共享状态文件的安全性：
-    progress.json      纯字符串 + settings，读不到/坏掉都走默认值
-    scan_cache.json    路径列表，加载时按存在性筛
-    usb_devices.json   只存字符串拓扑，别的平台读了也不会用
-    playlists.json     路径列表，同样按存在性自动跳过失效项
-
-
-========== 播放器改进清单（2026-11-17 第五批：三端独占输出） ==========
-
-[更正] 上一批写的"USB 独占仅在 Termux 生效"是错的。
-  独占输出三端都有，差的只是机制。现在按后端抽象成同一件事：
-    Android / Termux : termux-usb + usbfs 等时流（tools/usbsink.c，绕过 AudioFlinger）
-    桌面 Linux/macOS : ALSA hw: 直通（mpv --ao=alsa --audio-device=alsa/hw:N,0，绕过 Pulse/QipeWire）
-    Windows          : WASAPI 独占（mpv --ao=wasapi --audio-exclusive=yes，绕过 Windows 混音器）
-
-[新] 17. 独占输出后端抽象（utils/exclusive.py）
-  一个模块管三件事：后端识别、设备枚举/选择、mpv 独占参数生成。
-    detect_backend() -> 'termux' | 'alsa' | 'wasapi' | 'none'
-    available()      后端能不能用（Termux 看 termux-usb，其余看有没有 mpv）
-    get_config()     progress.json 里 ex_enabled / ex_backend / ex_device / ex_mixer
-    list_mpv_devices()  解析 mpv --audio-device=help，只取直通设备
-                        ALSA 只收 alsa/…hw:… ；WASAPI 只收 wasapi/…
-    guess_device()   从设备名里猜外接 DAC（usb/dac/xmos/speaker/耳机/扬声器…）
-    mpv_args()       完美输出时追加 --audio-format=s32 与
-                     --audio-samplerate=<源采样率>，锁住源格式不重采样
-    hw_volume_supported() / set_hw_volume()
-                     Termux -> UAC2 Feature Unit（usbsink 内部做）
-                     Linux  -> amixer -c N sset <控件> X%（自动挑 PCM/Master/Speaker）
-                     Windows-> 无命令行端点音量接口，只能软件音量
-
-  命令层完全复用，用户侧感觉不到区别：
-    usb            面板按后端显示不同内容（Termux 显示描述符档案，其余显示直通设备）
-    usb on         Termux 弹授权；Linux/Windows 直接选设备并记住
-    usb off        三端一样：关掉并释放（Termux 还会把接口还给内核驱动）
-    usb test       三端都能放 3 秒正弦波（Termux 用 usbsink tone，其余用 mpv lavfi）
-    usblist        三端都能列设备（Termux 用 termux-usb -l，其余用 mpv 设备表）
-    usbuse <n|id>  三端都能指定设备
-    perfect        三端都生效：Termux -> 32bit alt 直送；mpv -> --audio-format=s32
-                   + --audio-samplerate=<源采样率>
-    vol hw/sw      三端都能切；hw 在 Windows 会明确说"只能用软件音量"
-
-  设置键名统一：老键 usb_exclusive/usb_device 与新键 ex_enabled/ex_device
-  同写同读，所以升级后老设置不会丢，回退旧版本也能认。
-
-  本机自检（compat）现在包含三后端模拟，实测：
-    Termux 后端  可用，硬件音量走 UAC2 Feature Unit
-    模拟 Linux   mpv 参数：--ao=alsa --audio-device=dummy/hw:1,0
-                 --audio-format=s32 --audio-samplerate=44100
-    模拟 Windows mpv 参数：--ao=wasapi --audio-exclusive=yes
-                 --audio-device=… --audio-format=s32 --audio-samplerate=44100
-  注意：Termux 上 mpv 也有 alsa 输出，但拿不到 /dev/snd 权限，
-  所以 Android 仍必须走 usbfs 那条路，这点没变。
-
-[补] 18. Windows 端点音量（pycaw）
-  utils/exclusive.py 加 _windows_endpoint()：用 pycaw 拿默认播放设备的
-  IAudioEndpointVolume，set_hw_volume() 调 SetMasterVolumeLevelScalar。
-    · 兼容两代 pycaw 写法：新版 spk.EndpointVolume；老版 Activate+cast
-    · 结果缓存，避免每次调音量都重新初始化 COM
-    · 没装 pycaw / 不在 Windows / 初始化失败都只返回 (False, 原因)，不抛异常
-    · 另加 get_hw_volume() 读回当前硬件音量
-  依赖（只在 Windows 上需要）：
-    pip install pycaw comtypes
-  已知限制（写进 vol hw 的提示里）：
-    WASAPI 独占会绕过 Windows 音频引擎，部分声卡此时端点音量可能不生效；
-    遇到这种情况用 vol sw 改走软件音量。
-  用法不变：vol hw 选硬件音量，vol 60 设 60%，vol + / vol - 一格一格（50 格）。
-
-
-========== 播放器改进清单（2026-11-17 第六批：截图反馈的三个问题） ==========
-
-[修] 19. 探测命令参数传错（"弹窗都没有"的直接原因之一）
-  原来：termux-usb -r -E -e usbprobe <设备> json
-        termux-usb 的 -e 只能接一条命令，多出来的 json 会被判成多余参数，
-        探测根本跑不起来，于是既没弹窗也没数据。
-  现在：模式改走环境变量 USBPROBE_MODE=json，命令行只有设备路径：
-        USBPROBE_MODE=json termux-usb -r -E -e usbprobe <设备>
-        usbprobe.c 里模式优先取 argv[1]，没给就读 USBPROBE_MODE。
-
-[修] 20. 授权失败只说"No such device"，看不出怎么办
-  新增 _explain_failure()：把原始报错翻成人话，例如
-    No such device     -> 设备句柄失效：设备在列表里但系统不让 open，
-                          多半是上次独占断开后系统没放开，拔插一次就好
-    permission denied  -> 请在弹窗点确定（没弹窗就用 usb test 触发）
-    busy               -> 被别的程序占用，先 usb off / 退出其它播放器
-    无输出             -> termux-api 没响应，确认 Termux:API 应用已装
-  另外 No such device 会自动等 2 秒重试一次（偶尔系统只是慢半拍）。
-
-[修] 21. "48kHz 是它的上限"这句话有歧义，让人以为 44.1k 不支持
-  实际：44.1kHz 和 48kHz 都是原生直送（44.1k 按 44/45 帧交替分包，不重采样），
-        端点上限是 384 字节/ms，32bit@48k 正好用满，所以 88.2k/96k 才受限。
-  perfect 的说明改成按探测到的 alt 表动态算：
-    实际能力 : 16bit 最高 48.0 kHz / 24bit 最高 48.0 kHz / 32bit 最高 48.0 kHz
-    44.1kHz、48kHz 都是原生直送；更高的 88.2k/96k 超出端点容量，会明确提示并降级。
-
-[改] 22. 分类没约束力：在【播放控制】里直接敲 usb 也能执行
-  现在：分类内直接敲"本分类命令"仍可用（这是进入分类的意义），
-        但跨分类的裸命令会被拦下来并提示：
-          ⚠️ 你现在在【播放控制】分类里，而「usb」属于【设置】分类
-             先 back 回顶层再敲，或者显式写成 set-usb
-        显式写法（set-usb / 设置-usb）依然可用，那是明确意图。
-        表层命令（next / last / replay / quit …）任何分类里都能用。
-  提示文案同步改成：
-    ns_hint        本类命令可以直接输入（不用加前缀）；其它分类请先 back 或写 分类-命令
-    help_group_hint 进入方式: set   分类内可直接敲本类命令   跨分类: set-命令 或先 back
-
-
-========== 播放器改进清单（2026-11-17 第七批：系统音频被搞哑的事故处理） ==========
-
-[事故] 23. 开启独占后系统整个没声音，退出 Termux、拔掉耳机也不行，只能重启
-  根因（两个 bug 叠加）：
-    bug1 探针解析出了"空档案"
-        usbprobe 原来靠原始 GET_DESCRIPTOR 读配置描述符，
-        这台机器上 Android 的 usbfs 只回了 9 字节（配置头），
-        于是解析结果变成 UAC1 / 时钟源 -1 / 无音量 / alts=[]，
-        而这份空档案被当成"探测成功"缓存进了 usb_devices.json。
-    bug2 usbsink 拿着假参数硬操作设备
-        as_iface/ep 是 -1、alt 是 -1，代码却先 claim 再改采样率、再切 alt，
-        而且中途出错直接 return，没有把接口还给内核驱动。
-        内核侧的 snd-usb-audio 被顶掉后没重新绑回去，Android 音频 HAL 卡死，
-        连扬声器都不出声，只能重启恢复。
-
-  修复（四道闸门）：
-    1) usbprobe 改走 libusb 已解析好的结构（interface/endpoint 的 extra 字节），
-       不再自己发控制传输；并且做完整性校验：
-       as_iface<0 或 ep_out<0 或 alts 为空 -> 直接报错退出（退出码 5），
-       绝不输出/缓存半份档案。
-    2) usbdac 加 valid_profile()：档案必须能真拿去配硬件才算数；
-       不完整的一律当作"没探测过"，回落到内置档案；
-       档案带 _source 标记（cache=真探测过 / default=内置兜底）。
-       顺手清掉了这次污染的那份空档案。
-    3) usbsink 的安全闸门：
-       · claim 必须成功才继续；被内核驱动占用时默认"停止且不做任何修改"，
-         退出码 7，播放器据此回退系统输出（不再弄哑系统音频）
-       · 确需抢占必须显式 usb on force：走 USBDEVFS_DISCONNECT_CLAIM
-         （只针对 snd-usb-audio），并记住"我断开过"
-       · 任何退出路径（正常/信号/各种错误 return）统一走 release_iface():
-         alt 0 -> RELEASEINTERFACE -> USBDEVFS_CONNECT 重新绑定内核驱动
-       · force 模式下还要求拓扑必须是真探测过的（_source=cache），
-         否则拒绝启动，避免拿兜底参数去操作别的设备
-    4) 新增紧急恢复指令：set-usb panic
-       停独占播放 -> 关独占/force -> 打印恢复步骤：
-         a. 拔下小尾巴等 3 秒再插（最有效）
-         b. 开发者选项「停用 USB 音频转接」来回切一次
-         c. 开关蓝牙/插拔有线耳机，触发音频路由重算
-         d. 都不行只能重启（无 root 无法重启 audioserver）
-
-[修] 24. 分层没约束：顶层不带分类名也能执行
-  现在（也回答了上次那个"大问题"）：
-    表层命令（next/last/replay/quit/help/status/info…）任何地方直接敲
-    分类命令（usb/perfect/vol/usblist/usbuse/rescan/refresh/compat/loop…）
-      顶层必须写 分类-命令，或先进入分类
-      分类内可直接敲本分类命令
-      跨分类裸名一律拦截并提示写法
-  例：
-    usb                 -> ⚠️ 「usb」属于【设置】分类，顶层不能直接敲
-                            写法：set-usb   或先输入 set 进入分类
-    set-usb / set-usb on -> 正常执行
-    set 之后 usb on      -> 正常执行（本分类）
-
-
-========== 播放器改进清单（2026-11-17 第八批：退出自动释放独占） ==========
-
-[新] 25. 三层看门狗：用户把 Termux 划掉也能自动还接口
-  目标：不依赖 Python 的清理代码（划掉时 Python 根本没机会跑），由更底层兜住。
-  三层各管一段：
-
-  第 1 层 · usbsink 自带监视（C 层）
-    usbsink --watch-pid <播放器pid>
-      · 主循环 / 暂停等待里每轮都 kill(pid,0) 探测一次
-      · 播放器进程消失 -> 立刻 release_iface()（alt 0 -> RELEASEINTERFACE
-        -> USBDEVFS_CONNECT 重新绑定内核驱动）再退出
-    另外启动时 prctl(PR_SET_PDEATHSIG, SIGTERM)：
-      父进程(termux-usb)意外没了，也会收到 TERM 并走同样的收尾
-
-  第 2 层 · 启动器内嵌 shell 看门狗（Termux 会话层）
-    usbsink-launch 在 exec 之前先起一个后台子 shell：
-      while kill -0 $USBSINK_WATCH && kill -0 $SELF; do sleep 1; done
-      kill -TERM $SELF; sleep 3; kill -KILL $SELF
-    exec 后 $SELF 就是 usbsink 本身，所以这一层即使 C 层的循环卡住也能强制收摊。
-    实测（用 sleep 冒充 usbsink）：被监视进程一退出，1 秒内就打出了
-      [看门狗/shell] 播放器已退出，正在结束独占进程 2428
-    并且模拟进程确认已消失。
-
-  第 3 层 · usb_guard.sh（Termux 应用层兜底）
-    tools/usb_guard.sh：每 2 秒检查
-      1) 还有没有 audioplayer_usb/bin/usbsink 残留
-      2) pgrep com.termux 还在不在
-    只要 Termux 主进程没了而 sink 还在，就 pkill -TERM，3 秒后还在再 -KILL。
-    由播放器在启动独占时自动拉起（单实例，脚本内自己判断），也可手动 sh 运行。
-
-[新] 26. 进程内收摊 + 残留清扫
-  utils/usbdac.py 维护 _LIVE_SINKS 列表：
-    · atexit 注册 _kill_all_sinks — Python 正常退出/异常退出都会停 sink
-    · 接管 SIGTERM / SIGHUP / SIGINT：先还接口，再用原处理方式退出
-    · UsbSink.stop() 的等待时间从 1 秒放宽到 3 秒，给 release_iface 留足时间
-  sweep_sinks()：pkill -TERM 掉残留的 usbsink
-    · 启动播放器时自动跑一次（没开独占也会跑，顺手清上次崩溃的残留）
-    · 新指令 set-usb cleanup 可手动清
-
-  用法汇总（注意：顶层要带分类前缀）：
-    set-usb on / set-usb off
-    set-usb test / set-usb probe / set-usb force（写在 on 后面）
-    set-usb cleanup     清残留独占进程
-    set-usb panic       系统音频没声时的紧急恢复指引
-
-
-========== 播放器改进清单（2026-11-17 第九批：熔断被 USB 连坐） ==========
-
-[修] 27. 独占失败被当成"播放失败"，连挂 5 首触发熔断
-  现象：set-usb on 之后放歌，出现
-        ⚠ 播放失败 (1/5)…(2/5)… 一直到熔断
-  根因：
-    · 起播自检只看"进程还没死"（等 1 秒），而 termux-usb 报错往往晚一两百毫秒，
-      于是播放器以为独占成功，接着 ffmpeg 往死掉的管道写数据 -> 整首秒退
-    · 秒退在引擎里算"播放失败"，连挂 5 首 = 熔断
-    · 熔断原本是为"文件损坏/解码失败"设计的，这次被 USB 的次生问题连坐了
-  修复：
-    1) UsbPlayback.wait_ready(2.5)：必须看到 usbsink 日志里出现
-       "alt N 已激活" 才算真开流，否则抛错走回退（不再是"进程没死就算成功"）
-    2) note_usb_failure() / note_usb_success()：连续 2 次独占失败，
-       本次运行直接降级为系统输出（不改设置），避免每首歌白等两秒
-    3) Player.usb_died()：中途被拔/被系统收回时，引擎不记失败，
-       直接把这首用系统输出重放一次（只重放这一次）
-    4) 启动时若开着独占但设备没插：本次运行先禁用独占并提示，不弹窗、不白试
-    5) 熔断时如果这一轮和 USB 有关，额外打印：
-         ⚠️ 这一轮失败和 USB 独占有关：<原因>
-            独占问题不算文件损坏，输入 set-usb panic 可一键停独占
-            要继续听歌：输入 set-usb off 再 replay
-    6) 播放进程 stderr 落盘（$TMPDIR/audioplayer_last.log），
-       失败时打印 "↳ 播放器报错: …"。以前 mpv --really-quiet 把真正原因吞掉了。
-
-[实测] 独占开着但设备不可用时的表现：
-  第一次：打印原因 -> 自动回退系统输出 -> 正常放歌（不再算失败）
-  第二次：本次运行不再尝试独占 -> 直接系统输出
-
-[说明] 安全模式跑不出独占，这是 Android 的现实
-  Android 几乎总是把 snd-usb-audio 绑在 USB 声卡上，
-  所以"不抢占"的安全模式永远不会成功；真要独占必须 set-usb on force。
-  force 的保障：只断 snd-usb-audio、退出时 USBDEVFS_CONNECT 绑回去、
-  三层看门狗兜底、拓扑必须是真探测过的（否则拒绝启动）。
-
-[补] 28. 报错信息用独占进程自己的退出码
-  以前回退提示里显示的是 ffmpeg 的 224（管道被关的次生错误），看不懂。
-  现在取 usbsink 自己的退出码并翻译：
-    7 -> 接口正被内核驱动占用：默认不抢占，要用 usb on force
-    4 -> 和设备格式协商失败    5 -> URB 提交失败
-    6 -> 设备不接受该采样率    3 -> 没拿到设备 fd（授权没成功）
-
-
-========== 播放器改进清单（2026-11-17 第十批：为什么 Poweramp 能成功） ==========
-
-[查] 29. 与 Poweramp 的差异定位：force 模式其实一直没真正"整设备断开"
-  Poweramp 能做比特直通，靠的也是 usbfs（普通 App 无 root 只能走这条路）：
-    UsbManager 拿权限 -> UsbDeviceConnection.claimInterface(force=true)
-    force=true 在内核层就是 USBDEVFS_DISCONNECT_CLAIM
-  我们 force 模式有两个错：
-    1) flags 用错了：写的是 USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER
-       （含意是"除了这个驱动以外的都断"），实际想断的是 snd-usb-audio，
-       应该用 USBDEVFS_DISCONNECT_CLAIM_IF_DRIVER。
-       结果这条 ioctl 从来没成功过，一直在走老的 USBDEVFS_DISCONNECT 兜底。
-    2) 只断 AS 接口(1)，不管 AC(0)/录音(2)。
-       snd-usb-audio 会因此处于"半死"状态：声卡节点还在，PCM 流没了。
-       Android 的 audio HAL 正好卡在这上面 —— 这就是那次"全系统没声、只能重启"的机理。
-  修复：
-    · flags 改成 IF_DRIVER，driver="snd-usb-audio"
-    · 新增 --ifaces "0,1,2"：把整块设备上被 snd-usb-audio 占的接口全断开
-      （拓扑缓存里的 ac_iface / as_iface / capture_iface 自动拼出来）
-    · 退出时按逆序逐个 USBDEVFS_CONNECT 绑回去，并打印每个接口的结果
-    · 断开后系统音频会短暂切到扬声器（这是正常现象，和 Poweramp 一样）
-
-[用] 30. 自测脚本支持强制模式
-  FORCE=1 bash tools/usbtest.sh 48000 24 3
-    -> 真的从内核驱动手里接管，响 3 秒正弦波，退出后驱动自动绑回
-  先跑这条，响了再 set-usb on force。
-
-
-========== 播放器改进清单（2026-11-17 第十一批：听到声音了） ==========
-
-[里程碑] 31. usbfs 独占真正出声（实测可听）
-  三个致命 bug 修完才通的：
-
-  bug1 force 没传到 usbsink
-    Python 塞进环境变量 USBSINK_FORCE，但启动器没转成 --force 参数，
-    所以"set-usb on force"永远退化成安全模式（日志里一直说"默认不抢占"）。
-    修：启动器转发 + usbsink 自己读 USBSINK_FORCE 兜底。
-
-  bug2 控制接口没接管，采样率/音量请求全被内核挡住
-    日志里的 "设置采样率失败: No such file or directory" / "音量 Broken pipe"
-    不是设备问题：usbfs 要求"类请求发往的控制接口"也被本进程 claim，
-    我们只 claim 了播放接口(1)。
-    修：claim 播放接口后顺带 claim 控制接口(0) 和录音接口(2)，退出时一并释放。
-
-  bug3 发包节拍错，7.7 倍速灌数据（没声/变调的主因）
-    原来 URB 一完成就立刻再提交，3 秒发了 6646 KB（应约 844 KB）。
-    修：加 1ms 节拍器（g_t0 + packets_due），URB 用 busy 标记，
-        "有到期包才发"，没到期就 500µs 后重试；主循环改成
-        先收完成 -> 再按节拍补发 -> 没活干才小睡。
-    实测：
-      48 kHz / 24 bit -> 281.8 KB/s（理论 288），欠载 0，异常 0
-      44.1 kHz / 16 bit -> 172.6 KB/s（理论 176.4），欠载 0，异常 0
-
-[新] 32. 采样率锁定（set-usb rate）
-  已知限制：UAC2 改采样率的请求 wIndex = (接口<<8)|实体号 = 0x0009，
-  这台 4.19 内核的 usbfs 校验时把低字节当接口号，找"接口 9" -> 拒绝(ENOENT)。
-  退回 UAC1 端点式请求又被设备 STALL(EPIPE)。所以播 44.1k 时设备可能仍是 48k。
-  折中：set-usb rate 48000 把"发包速率"锁到设备实际时钟上（代价是轻微变速）。
-    set-usb rate           查看
-    set-usb rate 48000     锁定
-    set-usb rate auto      跟随源文件
-
-[注意] 内核驱动绑不回来这件事
-  这台内核的 USBDEVFS_CONNECT 返回 ENOTTY（不支持），
-  所以 force 之后 snd-usb-audio 不会自动绑回，需要拔插一次小尾巴。
-  这也是"能不用 force 就不用"的原因。
-
-[下一步方向] 如果采样率锁不住 / 想彻底避开风险
-  改走 Android 的 direct/AAudio 输出（HAL 直通），
-  不抢内核驱动、不影响系统音频，也更像 Poweramp 的做法。
-
-
-========== 播放器改进清单（2026-11-17 第十二批：实际播放不通的真正原因） ==========
-
-[查] 33. "测试能响、实际播放不行"的真相
-  日志证据（~/tmp/output.txt）：
-    set-usb on probe   -> 只把开关打开了，没带 force
-    replay             -> [安全] 接口被 snd-usb-audio 占用 -> 回退系统输出
-  也就是说：测试脚本走的是 FORCE=1（真抢占，能响），
-  播放器走的是非 force（不抢占，永远回退）。两条路根本不是同一条。
-
-[修] 34. set-usb on 默认改成 force
-  理由：Android 一直绑着 snd-usb-audio，safe 模式等于"永远不独占"，
-  用户每次都要多打一个 force，太容易踩空。
-  现在：
-    set-usb on            强制独占（默认）
-    set-usb on safe       不抢占（只在设备空闲时才独占）
-    set-usb on force      上面第一种的显式写法
-    set-usb on probe      参数非法 -> 直接打用法，不再"静默当 on 处理"
-  开启后的提示也改了口径：
-    "播放期间系统/Poweramp 会没声（这是正常的，说明真独占了）"
-    "判断是否真独占：播放时打开 Poweramp/系统音乐应当没声"
-
-[修] 35. 硬件音量按通道逐个试
-  日志里的 "[音量] 设备未提供硬件音量控制（Broken pipe）"，
-  这枚设备的 Feature Unit 可能不支持 master(cn=0) 通道。
-  现在依次试 master / 通道1 / 通道2，并同时试两种 wIndex 写法；
-  还失败就用 vol sw（软件音量）。
-
-[实测] 播放器内真独占（force + 采样率锁 48000，源文件 44.1k/16bit）
-  usb_sink.log：
-    alt 1 已激活（16 bit / 2 ch / 48000 Hz 等时流）
-    1.0s 187.9 KB / 2.0s 375.6 KB / ... / 7.0s 1313.1 KB
-    欠载 0，异常 0
-  187.9 KB/s ≈ 48000×2ch×2B/1024 = 187.5 KB/s，节拍完全正确。
-
-[已知限制] 采样率还是改不动（内核 usbfs 拦 wIndex），
-  所以设备时钟只能靠 set-usb rate 去"迁就"。
-
-
-========== 播放器改进清单（2026-11-17 第十三批：一暂停就断开 / 音高不对） ==========
-
-[修] 36. "从独占开始全程播放异常"的真凶：暂停信号发错了进程
-  播放器 spawn 的是 termux-usb，usbsink 是它的子进程。
-  旧代码 pause() 把 SIGUSR1 发给 sink.proc.pid —— 也就是 termux-usb。
-  而 termux-usb 没有 SIGUSR1 的处理函数，默认动作就是"终止进程"！
-  termux-usb 一死，usbsink 收到 PDEATHSIG(SIGTERM) 也跟着收摊，
-  于是播放器看到"独占中途断开" → 切回系统输出。
-  日志特征：已暂停 → [USB] 独占中途断开（设备被拔或系统收回）
-  修复：
-    · usbsink 启动时把自己的真实 pid 写进 $USBSINK_PIDFILE
-    · 播放器的 pause/resume 改为读 pidfile 再发信号；读不到就"不动"，绝不乱发
-    · stop() 依然发给 termux-usb（那是正常终止整条链）
-  实测：pause → 日志出现 3 秒空档 → resume → 继续以 187.5 KB/s 稳定送流，
-        在播状态保持 True，不再出现"中途断开"。
-
-[新] 37. 预热法：让设备时钟也能对上（弥补采样率改不动）
-  思路：内核不让 App 发 UAC2 采样率请求，但内核驱动自己可以。
-        所以起播前先用系统输出播 1 秒"目标采样率的静音"（mpv + lavfi anullsrc），
-        ALSA 会把 USB 声卡时钟设到该采样率；随后我们抢占并按同一速率发数据。
-  实现：usbdac.warmup_rate(rate)
-        · 每次会话只预热一次（避免每首歌前面都静音一下）
-        · set-usb rate 仍然是"强制发包含速率"的开关；rate=0 时跟随源文件，
-          由预热把设备对到源的采样率
-        · 开关：set_warmup（默认开）
-  注意：预热只在"内核驱动还绑着"的时候有效，所以拔插一次小尾巴后效果最好。
-
 
 ========== 2026-11-17 收尾决定：冻结 USB 独占，改走 AudioTrack ==========
 
@@ -676,3 +102,1577 @@
   采样率锁 : 跟随源文件
   极致完美 : 关（需要时 set-perfect 打开）
   音量     : 100%（软件音量，USB 硬件音量随独占一起冻结）
+
+
+========== 2026-12-04 按 Poweramp 设置页复盘的 A/B/C/D 修复 ==========
+
+[依据] 从 Poweramp 的 USB 输出设置页抄到的关键事实：
+  缓冲区大小        10 ms（自定义）
+  重新配置延迟      500 ms   —— 说明格式/采样率切换后要留静默窗口
+  暂停时释放 USB DAC 开启    —— 说明"流不停，设备就一直被占"，必须先交还再抢
+  USB DAC 采样率异常         说明「先激活备用设置(alt)，再设置采样率」，顺序很重要
+  开始时预热 / PCM·DSD 预热  默认关闭（说明预热不是必需品，但可作为兜底）
+
+[A] 静默抢占（解决 "Device or resource busy"）
+  Player._start_usb 的流程改成：
+    1) start() 开头已经 stop() 掉自己的播放（旧流关闭）
+    2) 采样率变化时先插静默窗口（见 D）
+    3) 预热（借系统输出把设备时钟设成目标值）
+    4) 再等 usb_release_wait（默认 800ms）让 HAL 真正放开设备
+    5) 才去 claim（C 层内部还有 4 次重试，每次间隔 250ms）
+  claim 失败时 C 层会明确打：
+    [占用] 接口 N 正被系统/其他应用使用（AudioFlinger 或别的播放器）
+    [占用] 想让独占成功：先暂停/关闭其它播放器，然后重试
+  播放器侧再把退出码 7 翻译成「判定：有别的音频正在使用这块声卡」。
+
+[B] 顺序修正（解决切 alt 被 STALL / 出怪声）
+  以前：claim -> 设采样率 -> 切 alt
+  现在：claim -> 切 alt -> 设采样率（对齐 Poweramp 的"激活目标备用设置后再设采样率"）
+  同时：采样率设不进去不再直接失败，改为警告并保持设备当前时钟
+        （以前是 return 6 直接放弃，等于这条路彻底不通）
+
+[C] 缓冲区可配（对应 Poweramp 的 10ms）
+  新增设置 usb_buffer_ms（默认 40，范围 8~200）
+  换算：URB 数 = buffer/8（每个 URB 8 包 = 8ms），发送提前量 = min(24, buffer/2)
+  指令：
+    set-usb buffer            查看
+    set-usb buffer 10         低延迟档（和 Poweramp 一致，但更容易断续）
+    set-usb buffer 40         默认稳定档
+  参数经环境变量 USBSINK_URB / USBSINK_FRAMES / USBSINK_LEAD 传给 usbsink，
+  topo 自检会回显 buf: urb=… frames=… lead=…ms。
+
+[D] 重配置静默窗口（对应 Poweramp 的"重新配置延迟 500"）
+  新增设置 usb_reconfig_wait（默认 500ms）
+  只在"本场播放中采样率发生变化"时插入，避免每首歌都静默。
+  指令：set-usb reconfig 500
+
+[已知能力边界]
+  无 root 读不到全局音频状态（audio_flinger 不可见），
+  所以"是否有别的 App 正在放音"只能靠 claim 失败来反推，并给出上述提示。
+
+[当前默认值]
+  usb_buffer_ms = 40     usb_release_wait = 800     usb_reconfig_wait = 500
+  预热 = 开    USB 独占 = 关（实验性，需 set-usb on 才启用）
+  输出通道 = AudioTrack/AAudio 直通
+
+
+========== 2026-12-04 二次收尾：AudioTrack 断续修正 + 提示符排版 ==========
+
+[查] 你这次听到的"撕裂"其实不是 USB 独占，而是 AudioTrack 通道
+  ~/输出.txt + usb_sink.log 显示：
+    usb_sink.log 只有一行 "Permission denied."（独占进程根本没起来）
+    播放器随后走的是系统输出（AudioTrack/AAudio）
+  也就是说这次的断续来自 mpv + AAudio 这条通道本身，不是 urbfs。
+  两个可疑参数：
+    1) --aaudio-performance-mode=low-latency —— 性能模式越小缓冲，越容易断续
+    2) --audio-samplerate=<源采样率> —— 强制按 44.1k 开流，部分 HAL 开不了就反复重开
+
+[修] 39. AudioTrack 参数改成"稳优先"，并全部可调
+    默认性能模式 none（原 low-latency → none）
+    默认不再强制源采样率（完美输出只保留 --audio-format=float）
+  新指令（set-audio 家族）：
+    set-audio                查看（模式 / 性能模式 / 是否强制源采样率）
+    set-audio on|off         AudioTrack 直通 / 系统默认
+    set-audio perf low|normal|power
+    set-audio rate on|off
+  如果换回 none 之后仍断续，可以再试 set-audio perf power（更省电更稳）。
+
+[修] 40. 提示符排版：♬ > 与输入同行，不再"孤零零吊在上面"
+  以前：提示符先打印，随后输出到来时把提示符顶到上一行，看着别扭。
+  现在：
+    · 输入线程在读取前打印提示符（同一行等你输入）
+    · 任何输出写进来之前，自动 \r\033[K 擦掉那行悬空提示符
+    · 输出打完，下一轮输入前提示符重新出现在行首
+  实测字节流：'♬ > ' + '\r\033[K' + 输出 + '\n' + '♬ > '… 排版干净。
+
+[状态] 独占仍为实验性（默认关）；本次没有再动 usbfs 逻辑。
+  输出通道 = AudioTrack/AAudio（性能模式 none，不强制源采样率）
+  缓冲参数保持上次的 40ms / 800ms / 500ms。
+
+
+========== 2026-12-04 第三次修正：音量不生效 / 假独占状态 / 提示符消失 ==========
+
+[修] 41. 音量调了没反应 —— 原来只存设置，不会作用到正在播放的进程
+  以前 set-vol 只写 progress.json 并提示"下次播放生效"，听感上等于没反应。
+  现在：
+    · mpv 加 --input-ipc-server=$TMPDIR/audioplayer_mpv.sock
+    · Player.set_volume() 通过 IPC 发 {"command":["set_property","volume",N]}，实时生效
+    · 起播前清掉旧 socket，避免连到已退出的 pmv
+  实测：set-vol 30 / 90 都返回"已实时生效 ✔"，音量为 mpv 实时音量（float 增益）。
+  另外 hw 模式在没跑独占时会明确提示：
+    ⚠️ 当前没有在跑 USB 独占，硬件音量用不上；日常听歌建议 set-vol sw
+
+[修] 42. "独占报假状态" —— 那两个地方确实在说假话
+  以前启动只做了"授权确认"，却打印"独占就绪"，容易误解。
+  改成：
+    启动 → [USB] 授权已确认：/dev/bus/usb/001/002（真正抢占发生在播放时）
+    面板 → 独占配置 : 已开启（这只是配置/授权，不代表此刻在独占）
+    面板 → 当前播放 : 没有走独占（这一行是真话：进程没在跑就是没独占）
+  另外，播放时若 sink 报 Permission denied / 占用，会明确写出原因并降级，
+  不会再让人以为"显示开=在独占"。
+
+[修] 43. 提示符消失 —— 上一版排版改动引入的回归
+  原因：提示符只在 readline 之前打印，一旦被输出擦掉，要等下一次输入才会回来。
+  现在加了一个 prompt-guard 线程：
+    · 任何输出到达 → 先 \r\033[K 擦掉悬空提示符
+    · 输出停止 100ms 后，如果输入线程还在等 → 自动把提示符补回同一行
+    · 命令被主循环取走之前不再重复打提示符（避免一次冒两个）
+  实测事件序列：♬ > → <CR><ESC>[K → 输出(正在播放/音频信息) → ♬ > …
+
+[状态]
+  USB 独占仍为实验性（默认关）；本次未改 usbfs 的抢占逻辑。
+  输出通道 AudioTrack/AAudio（perf=none，不强制源采样率）
+  音量模式 sw（mpv 实时音量）；缓冲参数 40 / 800 / 500
+
+
+========== 2026-12-04 第四次修正：AudioTrack 反而更断续 → 退回默认 AO ==========
+
+[查] 强制 aaudio 是我的错
+  上一版默认 output_mode=audiotrack，给 mpv 强加：
+    --ao=aaudio --aaudio-performance-mode=low-latency --audio-channels=stereo
+  这台机器上结果比默认更断续。原因很可能是：
+    · mpv 的 aaudio 输出在这台机器的 HAL 上路径并不优（它会自己挑更好的 AO）
+    · 我们又叠加了 channels/samplerate 强制参数，容易触发反复重开流
+  改回"默认什么都不加"后，mpv 自己选 AO，稳定性立刻回到从前。
+
+[修] 44. 输出参数改为"可选增强"，默认全关
+  output_mode 默认 = auto（不加任何附加参数）
+  audio_ao    默认 = auto（不指定 --ao）
+  两者都是 auto 时 mpv_args() 返回空列表 = 完全等于原始行为。
+  新指令：
+    set-audio ao auto|opensles|aaudio|pulse|alsa   选音频后端
+    set-audio on|off                               低处理参数开关
+    set-audio perf low|normal|power                aaudio 性能模式
+    set-audio rate on|off                          完美输出时是否强制源采样率
+  建议排查顺序：auto（默认）→ opensles → aaudio，哪个不断就用哪个。
+
+[答] Poweramp 到底怎么做到的（结论，不再猜）
+  1) 它是原生 App，直接用 AudioTrack/AAudio，并能设置
+     AUDIO_OUTPUT_FLAG_DIRECT / 合适的 buffer、线程优先级（音频线程 URGENT_AUDIO）。
+     Termux 里的 mpv 拿不到这些线程优先级与 flag，也调不了 HAL 侧缓冲。
+  2) 它自带解码与 DSP 链，缓冲是它自己排的（截图里"缓冲区 10ms"是它自己的环形缓冲）。
+  3) 它明确管"设备生命周期"（暂停时释放 USB DAC、同步/恢复硬件音量、重配置延迟 500ms）。
+  4) 它没有走 usbfs 抢内核驱动，所以不会撞我们遇到的那些坑。
+  结论：在 Termux 里靠 mpv 无法复制它的全部条件；
+        能做的是"别加多余参数 + 选对 AO + 给足本地缓冲"，也就是现在的默认状态。
+
+[状态] output_mode=auto，audio_ao=auto，完美输出关，USB 独占关，音量 sw 50%
+
+
+========== 2026-12-04 第五次微调：加 --audio-buffer 抗抖动 ==========
+
+[修] 45. 仍然轻微卡顿 → 加大 mpv 本地音频缓冲
+  mpv 的 --audio-buffer 默认只有 0.2 秒，在 Android 这种调度环境的手机上一抖就断。
+  现在默认加 --audio-buffer=0.50，并做成可调：
+    set-audio buffer 0.5 / 1 / 2       （秒；0 = 不设置，回到 mpv 默认 0.2）
+    set-audio buffer                  查看
+  说明：这是"本地缓冲"，不是 USB 那个缓冲；越大越不容易断续，代价是暂停/切歌稍慢。
+
+[顺带确认]
+  默认输出参数现在只剩一条 --audio-buffer=0.50，AO 仍是 auto（不加 --ao），
+  也就是"尽量不改 mpv 的默认行为，只把最容易出问题的那一项补上"。
+
+[当前默认状态（已归位）]
+  output_mode = auto      audio_ao = auto      audio_buffer = 0.50s
+  完美输出 = 关           音量 = sw 100%（实时可调）
+  USB 独占 = 关（实验性，冻结）
+
+
+========== 2026-12-04 第六次：卡顿的真正嫌疑 —— Android 限流 ==========
+
+[诊断] 用 mpv --log-file 抓日志对比两条 AO：
+  opensles（mpv 默认在 Termux 上选它）
+    device buffer: 11025 samples（约 250ms），无 error 行
+  aaudio
+    device buffer: 1772 samples（约 40ms），soft-buffer 22050
+    出现：AAUDIO_ERROR_DISCONNECTED, trying to reload...
+          AAudioStream_requestFlush() returned AAUDIO_ERROR_INVALID_STATE
+  也就是说 aaudio 这条路上流会被系统断开重连（这本身就会造成"顿一下"），
+  而 opensles 虽然稳，但缓冲是固定的 250ms、且 Termux 里没有音频焦点。
+
+[结论] 剩下的卡顿很可能不是 mpv 参数问题，而是 Android 对 Termux 的调度限制：
+  · Termux 没有音频焦点，也不是前台服务（媒体类 App 才有）
+  · 息屏/切后台后，普通 App 会被降到后台 cgroup、CPU 频率受限
+  · Poweramp 有前台服务 + 音频焦点 + URGENT_AUDIO 线程优先级，天然不受这个限制
+
+[修] 46. 播放期间自动持有 Termux wake lock
+  start_playback() 开始 → termux-wake-lock；退出 → termux-wake-unlock
+  启动时会打印：[防卡顿] 已获取 wake lock（息屏/后台不再被限流）
+  set-usb 面板新增一行：WakeLock : 已持有 / 未持有
+
+[还需你手动做一次（系统层面，App 改不了）]
+  设置 → 应用 → Termux → 电池 → 选「无限制 / 不优化」
+  否则息屏 1~2 分钟后仍可能被限流。
+
+[关于"把 mpv 专门提出来优化"]
+  可行，但要分清三件事：
+  1) 重编 mpv（改 aaudio 后端、开独占/低延迟、加线程优先级）
+     能碰到 URGENT_AUDIO 之类，但工作量 = 交叉编译 ffmpeg+mpv 工具链，几小时起步，
+     且每次升级都要重来；收益不确定（opensles 那条路其实没报错）
+  2) 自己写一个专用播放器（C + AAudio + ffmpeg 解码库）
+     这才是 Poweramp 的做法：自己排缓冲、自己设线程优先级、自己管设备生命周期。
+     工作量 1~2 天，但要重做格式支持/跳转/暂停/音量这些，等于重写播放内核。
+  3) 先做零成本的：wake lock + 电池白名单 + 选对 AO（opensles 更稳）
+     建议先验证这一层，能不能接受再决定要不要投入 1) 或 2)。
+
+[当前默认]
+  output_mode=auto, audio_ao=auto, audio_buffer=0.50
+  wake lock 自动持有 / USB 独占 关 / 音量 sw 100%
+
+
+========== 2026-12-08 第七次：独占输出从"能出声"做到"接近完整" ==========
+
+[背景]
+  上一轮（12-04）留下的问题是：独占后撕裂、音量调不了、每次都要拔插小尾巴。
+  这一轮用 usbfs ioctl 实测 + 内核源码对照，把这三件事逐个拆开。
+
+[1] 采样率设不上 / 音量调不了 —— 真正根因：wIndex 写反了
+  UAC2 的 wIndex 是 (实体号 << 8) | 接口号，旧代码写成 (接口号 << 8) | 实体号：
+    clock  -> wIndex = 0x0009，低字节 9 被 usbfs 当成接口号 -> EPERM
+    volume -> wIndex = 0x0002，低字节 2 被当成录音接口  -> 设备 STALL -> EPIPE
+  修：新增 uac2_index()，统一成 (实体<<8)|接口，替换 8 处调用
+  实测：SET_CUR 采样率 / 音量全部返回 ACK
+
+[2] 这枚尾巴"只写不读"
+  GET_CUR / GET_RANGE 全部 STALL（音量范围、当前采样率都读不回来）
+  修：
+    · 采样率以 SET_CUR 的 ACK 为准，日志写明"设备回了 ACK，但不支持读回校验"
+    · 硬件音量：读不到范围时按 -40~0 dB / 1/256 dB 盲写（仅 vol hw 时启用）
+    · 默认仍走软件音量（可验证、可实时改）
+
+[3] 软件音量：从"起播定死"改成"播放中实时"
+  以前把增益塞进 ffmpeg 的 volume 滤镜，改音量要等下一首。
+  现在 usbsink 在送数前逐采样缩放（s16/s24/s32），控制 FIFO 的 V 命令实时生效。
+  Python 侧探测新二进制后不再给 ffmpeg 加增益（避免双重衰减）。
+  顺带修了一个坑：set_volume 每次开/关 FIFO，连发会被 read() 时序吞掉
+  （实测连发 4 次只生效 1 次），改成常开写端句柄。
+
+[4] 收尾必须拔插 —— 根因：CONNECT 不是顶层 ioctl
+  直接 ioctl(fd, USBDEVFS_CONNECT) 永远返回 ENOTTY，因为它只是
+  USBDEVFS_IOCTL{ ifno, ioctl_code } 里的子命令。
+  而且必须先交给 AC 接口 0：snd-usb-audio 的 probe 从 AC 起来，
+  它一绑上就会把 AS / 录音接口一起接管。
+  修：alt0 -> RELEASE -> 包装 CONNECT(0) -> (1) -> 录音口 -> 复核 -> 还不行才 RESET
+  实测："[收尾] 驱动已全部交回，系统音频正常"，不需要拔插。
+
+[5] 48kHz 没声音 —— 根因：发包按毫秒切，设备按 125µs 微帧收
+  这枚尾巴是高速设备，mps 192/288/384 是"每微帧"容量。
+  以前每 1ms 塞一个大包（176~192 字节）占一个微帧、空七个，
+  总量对但 8 倍突发，48k 正好顶满 mps，设备直接不认 -> 电流声 / 无声。
+  修：新增微帧节拍（--denom 8000），8 包 ≈ 1ms 一个 URB
+  实测 48000Hz：
+    [状态] 93.0s 已送 17443.9 KB / 47999 帧每秒(目标 48000)
+           欠载 0 / 异常 0 / 在途 16 / 帧错 0
+
+[6] 发包档位做成 0~5 六级可调（0=最激进，5=最省）
+  set-usb micro       看菜单（每档列出 粒度 µs / URB 数 / 提前量）
+  0 insane   125µs/包 + 32 URB + 提前  8ms
+  1 turbo    125µs/包 + 24 URB + 提前 15ms
+  2 standard 125µs/包 + 16 URB + 提前 30ms（推荐起点）
+  3 half     250µs/包 +  8 URB + 提前 30ms
+  4 quarter  500µs/包 +  8 URB + 提前 40ms
+  5 coarse   1ms/包   + 10 URB + 提前 60ms（48k 会自动退回 44.1k）
+  说明：USB 2.0 高速等时帧固定 125µs、一帧一个包，再细物理上做不到；
+        0~2 档区别在队列深度与提前量，3~5 档是变大变省。
+
+[7] 预热采样率恢复成三档菜单
+  set-usb rate     -> 1) 44100  2) 48000  3) 跟随音源
+  set-usb on 1|2|3 也能直接带档位
+  显式锁定优先于"设备只吃 44.1k"的自动重采样。
+
+[8] 自动切歌失效 —— 最后定位到"方法没接到类上"
+  现象：一首放完就重放同一首，日志写
+        eof: usb=True rc=0 usb_died=True
+        命中"独占中途断开"分支 -> 重放这首
+  过程（每一步都是真错）：
+    a) 用 termux-usb 壳的退出码判断，壳常返回 1 -> 每首都判失败
+    b) alive() 把 ffmpeg 的退出也算"不在播"，正好卡在 ffmpeg 先退、
+       usbsink 还在送尾巴的窗口
+    c) finished_ok() 一直写在 UsbSink 里，播放器调用 UsbPlayback.finished_ok()
+       抛 AttributeError，被 except 兜成 False -> 又变成"中途断开"
+  最终修法：
+    · 起播时挂 watcher 线程，阻塞等 ffmpeg 和 usbsink 都退出再下结论（ok/dead）
+    · finished_ok() 正式放到 UsbPlayback，读 watcher 结论
+    · watcher 读日志失败也照样落结论；usbsink 卡住 3 秒就 terminate
+    · 判断函数抛异常时按"正常放完"处理，绝不置 usb_died
+  实测：切歌恢复，index 正常推进。
+
+[9] 音量记忆 / 配置文件首次启动就创建
+  · 音量存进 progress.json: settings.usb_volume_pct（默认 40）
+    起播后 0.35s / 1.2s 各再下发一次，专治"重新独占后设备复位成满音量"
+  · ensure_progress_file()：第一次启动就建 progress.json 并补齐 26 项默认设置
+  · clear_progress() 不再删文件（以前退出会把设置一起删掉），只清 file/position
+
+[10] 歌单：记住上次用的是哪个歌单
+  · progress.json 新增 playlist 字段，切换歌单时立刻写入
+  · 启动时该歌单还在就打印"↻ 接着上次的歌单：xxx（N 首）"并沿用它
+
+[11] 歌单名字允许空格 / 引号
+  · 命令切分从 line.split() 换成 split_args()，支持引号分组与反斜杠转义
+    （转义表：\空格、\"、\'、\\；其它 \x 原样保留，避免 Windows 路径被吃掉）
+  · pl new / del / show / add / pl <名字> 都改成"剩余参数合并成名字"
+  · 名字里真要带引号用 \" 或 \'；不加转义的引号只起分组作用
+  · 未闭合引号只提示、不修改用户输入
+
+[12] 诊断与日志（为排错用，不影响播放）
+  · usb_sink.log 改成追加，每首歌开头写一行：
+      ===== 16:45:02 起播 | 曲名 | 44100 Hz / 16 bit | ch=2 | 起点 0.0s =====
+  · 状态行：帧每秒(目标 N) / 在途 / 帧错 / 电平 dBFS / 提前 ms / 粒度 Hz
+  · engine 日志（/data/data/.../tmp/audioplayer_engine.log）只记关键点：
+      input 原文 / usb-start / usb-ready / usb-fail / eof(finished,end_state) /
+      是否命中"中途断开" / decide(切歌决策)
+
+[当前默认]
+  usb_micro_level=2（125µs/包, URB 16, 提前 30ms）
+  volume_mode=sw, usb_volume_pct=40
+  48k 在微帧档下直连可用；1ms 档下会自动重采样到 44.1k
+
+
+========== 2026-12-08 第七次的踩坑过程（按发生顺序） ==========
+
+[起点] 用户三个抱怨
+  1) 独占后放音乐是撕裂的
+  2) 音量满、调不了
+  3) 48k 只有电流声，之后连 44.1k 也放不了，要拔插
+
+[修] 47. 先查"能不能设采样率"，撞到 wIndex 写反
+  过程：先用 termux-usb 拿 fd，写探针直接发 ioctl。
+    发现 clock SET_CUR 返回 EPERM、volume GET 返回 EPIPE。
+    一开始误以为"设备被系统占用"，直到读了内核 drivers/usb/core/devio.c 才明白：
+      usbfs 对类请求会用 wIndex 低字节去校验接口号；
+      而 UAC2 的 wIndex 应该是 (实体号 << 8) | 接口号。
+    旧代码写成 (接口号 << 8) | 实体号，于是 clock 变成 0x0009、volume 变成 0x0002，
+    低字节 9 / 2 被当接口号 → 一个 EPERM、一个 STALL。
+  解决：新增 uac2_index()，统一 (实体<<8)|接口，替换 8 处调用。
+  结果：SET_CUR 采样率 / 音量全部 ACK。
+  新问题：能写不能读 —— GET_CUR / GET_RANGE 依然 STALL，这枚尾巴是"只写不读"。
+
+[修] 48. 音量：硬件只写不读，就退回软件，但软件音量改不动
+  过程：设备读不到音量范围，硬件音量只能盲写；于是默认走软件音量。
+    可软件音量原本是把增益塞进 ffmpeg 的 volume 滤镜 —— 起播时算一次，播放中改无效。
+  解决：usbsink 在送数前逐采样缩放（s16/s24/s32），控制 FIFO 的 'V' 命令实时生效；
+        Python 侧探测新二进制后不再给 ffmpeg 加增益（避免双重衰减）。
+  新问题：连发 4 次音量只有 1 次生效 —— FIFO 每次 open/close，
+        usbsink 的 read() 有时拿到 0 长度就返回，数据被吞。改成常开写端句柄。
+  新问题2（事故）：为了"让 vol 80 听起来像 80%"，我把盲写范围按 -128~0 dB 计算，
+        40% 落到 -76 dB，等于把设备音量寄存器写死到近乎静音。
+        更糟的是这个值留在芯片里，关掉独占、走系统输出也一样没声音。
+        解决：用 usbfs 抢回控制接口 0，SET_CUR 写 0 dB + 取消 mute，再把驱动交回；
+        同时把盲写范围改成 -40~0 dB，并规定只有显式 vol hw 才启用盲写。
+
+[修] 49. "每次退出都要拔插小尾巴"
+  过程：日志里永远是 [收尾] 接口 N 重新绑定失败(Not a typewriter)。
+    查内核源码才知道 USBDEVFS_CONNECT / DISCONNECT 不是顶层 ioctl，
+    只是 USBDEVFS_IOCTL{ ifno, ioctl_code } 里的子命令 —— 直发必 ENOTTY。
+    还有第二个坑：snd-usb-audio 的 probe 是从 AC 接口(0) 起来的，
+    只把 AS 接口(1) 交回去，驱动会半绑在半死状态（声卡在、PCM 没了）。
+  解决：alt0 → RELEASE → 包装 CONNECT(0) → (1) → 录音口 → GETDRIVER 复核；
+        仍失败才 RESET 重新枚举。
+  结果：日志出现 [收尾] 驱动已全部交回，系统音频正常，不用拔插了。
+
+[修] 50. 48k 无声：先猜错一次
+  过程：第一反应是"这枚尾巴不吃 48k"，于是给它加了 only_rates=[44100]，
+        遇到 48k 源自动重采样到 44.1k —— 这条本身能用，但只是绕开问题。
+    实测发现 44100 正常、48000 只有几乎听不到的电流声，且 SET_CUR 明明 ACK 了。
+    试过：不设时钟、先设时钟、时钟换 id10、先写 CLOCK_SELECTOR、端点式(UAC1)请求、
+          设完等 500ms / 1500ms 重锁 —— 全部无效。
+    转机：看描述符 mps = 192/288/384。48k×16bit 每毫秒正好 48 帧 × 4 字节 = 192 字节 = mps，
+          而设备同时支持 32bit/384kHz —— 这说明 mps 是"每 125µs 微帧"的容量，它是高速设备。
+  结论：我们每 1ms 塞一个大包，只占 1 个微帧、空 7 个，形成 8 倍突发；
+        44.1k 时 176 字节刚好躲过，48k 时 192 字节顶满 mps，设备直接不认。
+  解决：新增微帧节拍（--denom 8000），8 包 ≈ 1ms 一个 URB。
+  结果：48000Hz 实测 47999 帧/秒、欠载 0、在途 16、帧错 0，真出声了。
+        既然 48k 能用，only_rates 那条限制就只在 1ms 粒度下保留。
+  新问题：在途仍然只有 0~1 —— 因为我把"所有 URB 用 ISO_ASAP"当成了缓冲，
+        实际上内核是"立刻排、立刻完成"，等于没有队列。
+        改回自己排帧号 + 允许"能发几包发几包"，在途才涨到 16。
+
+[修] 51. 发包档位化（0~5）
+  过程：既然粒度影响这么大，就做成可选。
+    但 USB 2.0 高速的等时帧固定 125µs、一帧一包，比这更细物理上做不到。
+    所以 0~2 档粒度相同（125µs），区别在队列深度和提前量；3~5 档是变大变省。
+  结果：set-usb micro 0~5，每档都列出 粒度 µs / URB 数 / 提前量，
+        菜单里写明"更细做不到"这个物理边界。
+
+[修] 52. 自动切歌失效：一个 bug 套着一个 bug，改了四轮才对
+  现象：一首放完就重放同一首；日志里是
+        eof: usb=True rc=0 usb_died=True
+        命中"独占中途断开"分支 -> 重放这首
+  第 1 轮：以为是"结束判定过早"，改 is_playing()；
+           并用 termux-usb 的退出码判断成败 —— 但那个壳常返回 1，
+           于是每首歌放完都被判成"独占中断"。错。
+  第 2 轮：改用 usbsink 日志里的 [结束] 共送 作为"正常收尾"依据。
+           日志时序有时还没落盘，仍然偶发误判。错。
+  第 3 轮：加 watcher 线程，阻塞等两个进程都退出再下结论。
+           但 finished_ok() 一直写在 UsbSink 类里，
+           播放器调用的是 UsbPlayback.finished_ok() → AttributeError
+           → 被 except 兜成 False → 又变成"中途断开"。错。
+           同时 watcher 线程因为同一个 AttributeError 直接死掉，
+           不落结论 → alive() 永远"还在播" → 进度条一路跑到 5 分钟，
+           必须 Ctrl+C 才回提示符。
+  第 4 轮：把 finished_ok() 正式放进 UsbPlayback；watcher 里加 try/finally，
+           读日志失败也照样落结论；usbsink 卡住 3 秒先 terminate 再 kill；
+           判断函数抛异常时按"正常放完"处理，绝不置 usb_died。
+  结果：日志变成 eof: ... finished=True → decide: action=eof -> next_index=5，切歌正常。
+
+[修] 53. 配置文件与进度
+  过程：发现退出后 progress.json 会整个消失 —— clear_progress() 直接 os.remove()，
+        于是设置、歌单、音量全跟着没了。用户改完设置第二天发现"全忘了"。
+  解决：clear_progress() 只清 file/position，不删文件；
+        新增 ensure_progress_file()，第一次启动就建文件并补齐 26 项默认设置；
+        音量写进 settings.usb_volume_pct（默认 40），起播后 0.35s/1.2s 各再下发一次，
+        专治"重新独占后设备把音量复位成满"。
+  另外：记住上次用的歌单（progress.json 的 playlist 字段），启动时自动恢复。
+
+[修] 54. 歌单名字带空格被截断
+  过程：命令切分是 line.split()，所以 "pl new phigros chapter9" 只剩 phigros。
+        用户试过 python 风格的反斜杠和引号，都不行（因为根本没做转义解析）。
+  解决：切分改成 split_args()：支持引号分组、反斜杠转义
+        （\空格、\"、\'、\\，其它 \x 原样保留以免吃掉 Windows 路径）；
+        歌单命令改成"剩余参数合并成名字"；
+        未闭合引号只提示、不修改用户输入。
+  结果：phigros chapter9 / phigros\ chapter9 / "phigros chapter9" 都能正确建出来。
+
+[修] 55. 观测手段：先能看清，再谈修
+  过程：这轮排查最大的教训是"看不见"。
+    以前 usb_sink.log 每次起播用 'w' 覆盖，只看得到最后一首，
+    于是"没切歌"和"切了但被重放"在日志里长得一样。
+  解决：
+    · usb_sink.log 改成追加，每首歌开头一行分隔头
+      ===== 16:45:02 起播 | 曲名 | 44100 Hz / 16 bit | ch=2 | 起点 0.0s =====
+    · 状态行补齐：帧每秒(目标 N) / 在途 / 帧错 / 电平 dBFS / 提前 ms / 粒度 Hz
+    · engine 侧只记关键点（不刷屏）：
+      input 原文 / usb-start / usb-ready / usb-fail / eof(finished, end_state) /
+      是否命中"中途断开" / decide 切歌决策
+  有了这三样，52 号那串 bug 才在第 4 轮被一眼定位（日志里 finished=None 就是线索）。
+
+[现在的状态（2026-12-08 收尾）]
+  能放：44.1k / 48k 都正常；48k 需要微帧档（0~2 档）
+  能调：软件音量实时生效、可记忆；硬件音量需 vol hw（盲写，-40~0 dB）
+  能切：一首放完自动进下一首
+  能收：播放结束自动把驱动交回内核，系统音频恢复，不用拔插
+  还欠：
+    · 锁屏/切后台/别的播放器在跑时仍有偶发卡顿（档位 0~1 可再压一些）
+    · 音量键在独占下无效（绕开了 AudioFlinger，只能用 vol）
+    · 1ms 粒度档（5 档）下 48k 不可用，会自动重采样到 44.1k
+
+[工作目录约定（2026-12-08 起）]
+  /data/data/com.termux/files/home/agent_work
+    usb_probe/  usbfs 探针与实验脚本
+    patches/    改代码用的补丁脚本（留档）
+    logs/       内核源码快照与各次实测输出
+  以后新写的测试脚本、抓的日志、一次性补丁都放这里，不再丢在 ~ 根目录。
+
+
+========== 2026-12-09 第八次：按 DAC 分别保存配置 ==========
+
+[问题一] 换了一台 DAC（AB13X USB Audio，0020:0b21）之后全是电流声
+  现象：44.1k/24bit 的 FLAC 播出来只有电流声。
+  排查：新设备是 UAC1（不是 UAC2）、只有 16bit、时钟源未报告（clock_id=-1）。
+    三个原因叠在一起：
+      1) 微帧档位是给 USB 2.0 高速设备用的（125µs 一帧、8 帧一毫秒），
+         而 UAC1 全是全速 12Mbps，等时帧就是 1ms；
+         按 8 个微帧塞 1ms 数据 → 设备每秒只收到 1/8 数据量 → 电流声
+      2) get_profile 的兜底是"缓存里只有一个档案就拿它用"，
+         于是把 CX31993 的 alt 表（16/24/32bit）套到了 AB13X 上，位深直接选错
+      3) clock_id=-1、has_volume=false 时还在拿 -1 拼 wIndex 发 SET_CUR
+  修：
+    · DEFAULT_PROFILE 改成中性档案（16bit/48k，不猜时钟源、不猜音量单元）
+    · get_profile 只认"路径命中"或"VID:PID 命中"，否则用中性档案
+    · usbsink 里 clock<=0 直接跳过设采样率、unit<=0 直接走软件音量
+    · uac2=False 的设备强制 1ms 发包（忽略微帧档位）
+    · 顺手清掉硬编码的「CX31993+MAX97220」提示，改成读当前设备名；
+      "时钟源 -1" 显示成"未报告"
+  结果：AB13X 正常出声（16bit / 48kHz / 1ms 发包 / URB 10 / 提前 60ms）
+
+[问题二] 多台 DAC 会串用配置
+  现象：独占相关的设置（档位、采样率锁、音量、缓冲）都写在 progress.json 的
+        settings 里，是全局的。换一台尾巴后，上一台的值会直接套上去。
+  解决：新增 dac_profiles.json，按 vid:pid 分设备保存；progress.json 只留
+        文件/位置/歌单这类全局信息。
+
+  设备项（22 个，只影响当前这台 DAC）：
+    usb_micro_level / usb_micro_hz / usb_micro / usb_urb_count / usb_lead_ms
+    usb_rate_lock / usb_warmup / usb_known_rates / usb_only_rates
+    usb_buffer_ms / usb_release_wait / usb_reconfig_wait / ex_force
+    volume_mode / volume_step / usb_volume_pct
+    output_mode / audio_ao / audio_buffer_sec / audio_force_rate / audio_perf
+    perfect_output
+
+  读取顺序：最低标准 → 本机存档（不再继承全局的设备项）
+  于是：换新 DAC → 最低标准；插回老 DAC → 用它自己的那份；两台互不影响。
+  一次性迁移：如果全局那些值当初就是在这台设备上调的（usb_vidpid 匹配），
+  第一次见面时抄一份进它自己的档案，之后各管各的。
+
+[探测 → 默认参数 → 存档]
+  · 探测成功后自动 remember_caps()：把能力快照（vid/pid/uac2/clock/unit/alts）写进档案
+  · 再按能力推出默认参数（seed_from_caps，已有的项不覆盖）：
+      UAC2          -> 档位 2（125µs/包、URB 16、提前 30ms）
+      UAC1 / 未报告 -> 档位 5（1ms/包、URB 10、提前 60ms）
+      音量 40% / 软件音量 / 采样率跟随 / 预热开
+  · 能力表不可用时（没探测过）直接按最低标准 16bit / 48000Hz 走
+
+[新增命令]
+  usb dacs       列出已记住的 DAC（标识 / 名称 / 更新时间 / 档位 / URB / 提前 / 音量）
+  usb defaults   按探测结果重算当前设备的默认参数（覆盖手改值）
+  usb forget     忘掉当前设备，下次按最低标准
+  usb 状态卡新增一行：标识 : vid:pid（设备名）
+
+[第九次补充：progress.json 瘦身 + 按列表存档]
+
+1) progress.json 只留全局
+   settings 现在只剩 5 项：ex_enabled / ex_backend / usb_device / ex_device / usb_vidpid
+   其余 22 项设备相关设置全部在 dac_profiles.json 里按 vid:pid 存。
+   启动时还会跑一次 prune_settings()：
+     · 删掉 progress.json 里遗留的设备项
+     · 顺手清掉旧键名（usb_exclusive -> ex_enabled）
+   以前 clear_progress() 是直接 os.remove(progress.json)，会把设置一起删掉；
+   现在只清进度：给了列表名就只清那一份存档。
+
+2) 按播放列表分别保存进度
+   progress.json 新增 resume 段：
+     "resume": {
+        "phigros chapter9": {"file": "...", "position": 42.5},
+        "":                 {"file": "...", "position": 12.0}     ← "" 表示默认列表
+     }
+   写入时机：
+     · 退出（quit）时存当前列表
+     · 切换列表（pl 名字 / pl 默认）之前，先把当前这首存回"原列表"
+   读取时机：启动时先恢复上次的列表，再从这个列表的 resume 里取 file/position。
+   兼容：没有 resume 段的旧档案，仍然回落到顶层 file/position（当作默认列表）。
+
+   这样"用自定义列表听到一半退出，下次打开"会回到那个列表、那首歌、那个位置，
+   而不是回到默认列表的进度。
+
+[第十次：pl add 增加"来源"，不再只能从当前列表加]
+
+[问题] pl add 只有"加到哪"，没有"从哪加"：
+  旧语法 pl add <目标> [-n1,3-5] 取的是 ctx.files（当前正在播的列表），
+  而且不给位置就只加"当前这首"。想从默认歌单里挑几首根本没表达方式。
+
+[新语法]
+  pl add <目标>                    把当前这首加到目标末尾
+  pl add <目标> -n1,3-5            从【默认歌单】取第 1、3~5 首加进去
+  pl add <目标> <源歌单> -n3 5     从指定歌单取（位置可写多个）
+  pl add <目标> <源歌单> -n3 @2    插到目标第 2 位（@N = 目标位置）
+  pl <源歌单> 3 add <目标> [@2]    另一种写法：源歌单在前
+
+  规则：
+    · 源歌单省略 = 默认歌单（ctx.default_files），不是当前播放列表
+    · 省略位置   = 当前这首
+    · @N        = 插入到目标歌单第 N 位，不给就追加末尾
+    · 位置支持 3 / 3,5 / 3-5 / -n3 多种写法
+    · 目标位置用 @N 区分，避免和源位置混淆
+
+[实现]
+  · utils/playlists.add_tracks(name, paths, at=None)：支持按位置插入
+  · module/playlist 新增 _looks_pos / _parse_at / _source_tracks / _do_add
+  · 前缀形式在解析 sub 之前先识别（pl <源> <位置> add <目标>）
+  · 源歌单为空/不存在、指定了源却没给位置、位置越界都会给明确提示
+  · pl help 里补了这五种写法
+
+[实测]
+  默认池：故乡 Homeland.flac / 《Ж》.ogg / 在银河中孤独摇摆.flac / 原神DISCO.ogg
+  pl add 测试目标 -n1,3        -> 加了 2 首（故乡、在银河）到末尾
+  pl add 测试目标 -n5 @1       -> 把第 5 首插到第 1 位，顺序正确
+  pl add 测试目标（不给位置）  -> 加当前这首，已在库里所以 0 首（去重生效）
+
+[第十一次：重采样说明写清楚 + 截止比率 + 极致完美的优先级]
+
+[问题] 音频信息面板里"重采样：由播放器自动适配 (输入: 48 kHz)"只有一行，
+  看不出到底重采没有、重采样到多少、最后送出去是什么格式，像在糊弄人。
+
+[改] 面板改成三段，各自独立：
+    重采样   : 不需要（48 kHz 直通）
+            或 44.1 kHz → 48 kHz（108.8%，soxr，截止 99%）
+    最终输出 : USB 直连（独占）48 kHz / 16 bit，alt 1
+              · 设备支持 48000 Hz，44100 Hz 已改为 48000 Hz 输出
+              · 源是 24 bit，设备只支持 16，已按 16 bit 输出
+  非独占时会写成"系统音频输出（由 HAL 决定）"，不再假装知道具体格式。
+
+[新] 重采样截止比率（全局设置，1~99%，封顶 99）
+  为什么封顶：100% 会撞到奈奎斯特，soxr 在极限处会有明显镜像/振铃。
+  生效方式：真的需要重采样时（源采样率 ≠ 输出采样率）：
+    1) 重采样器用 soxr（libsoxr，sox 家族的算法）
+    2) 截止 < 99% 时再加一级低通：f = min(源,目标)/2 × 截止%
+  命令：set-audio resample 95     （不带参数显示当前值）
+  存储：progress.json 的全局 settings.resample_cutoff（跟设备无关）
+
+[优先级：锁定 > 极致完美 > 能力]
+  以前 perfect 只看"能不能塞下"，会把采样率也按源走，
+  和"用户强制 48k"打架。现在顺序固定为：
+    1) 用户锁定采样率（set-usb rate N / 预热档）优先
+       → 源 44.1k、锁 48k：重采样到 48k（面板会显示 108.8%）
+       → 源与锁定值相同：直通，不重采样
+    2) 极致完美只影响"位深目标"：按设备能力从 32 → 24 → 16 挑最高可用档
+       （32bit 走的是整数 PCM，不是 float；解码内部才是 float）
+    3) 没锁定（auto）：能跟随源就跟随源，跟随不了按能力取最接近的档
+
+[实测]
+  锁 48k + perfect + 源 44.1k/16bit -> (48000, 16)，面板写"108.8%，soxr，截止 99%"
+  锁 48k + perfect + 源 48k/24bit   -> (48000, 16)，提示"源 24bit 设备只支持 16"
+  auto + perfect + 源 44.1k/16bit   -> (48000, 16)，提示"已改为 48000 Hz 输出"
+
+[第十二次：两处小问题 + 插上小尾巴自动切独占]
+
+[1] 小尾巴没插，面板却写"USB 直连（独占）"
+  现象：独占开关是 on、但耳机已拔、声音从扬声器出，音频信息里仍然显示
+        最终输出 : USB 直连（独占）48 kHz / 16 bit, alt 1
+  原因：_pipeline_targets 只判断"独占开关开没开"，没判断设备在不在
+  修：必须"开关 on + 设备在"才写 USB 直连；否则写系统输出，并补一句原因
+      实测：
+        独占开、设备不在 → 系统音频输出（由 HAL 决定）
+                          · 独占是开着的，但当前没插小尾巴 —— 本次走系统输出
+        独占开、设备在   → USB 直连（独占）48 kHz / 16 bit，alt 1
+        独占关           → 系统音频输出（由 HAL 决定）
+
+[2] 启动横幅的版本号停在 2026-11-17.13
+  容易让人以为跑的是老代码。VERSION 更新为 2026-12-09.1。
+  注意那一行的其它字段（独占/force/采样率锁）都是实时读配置的，不是写死的。
+
+[3] 插上小尾巴自动切独占（用户要求：只在开销极小时才做）
+  做法：不额外开线程，复用已有的 0.2 秒轮询循环，每 25 次（约 5 秒）
+        跑一次 termux-usb -l 判断设备在不在。开销 = 5 秒一次的进程调用。
+  流程：
+    · 独占开着、当前在用系统输出、检测到设备出现 → 记下当前位置，
+      停掉 mpv，回到起播处从同一位置用 USB 重开
+    · 打印 [USB] 检测到小尾巴插入，切到独占输出（从 N 秒接着放）
+    · 拔掉之后复位标志，下次插上还能再自动切
+    · 一次切换失败不会每 5 秒重试（_HOTPLUG 标记），避免反复打断
+  另外：即使这里没切成，下一首歌起播时本来就会自动用 USB（因为设备在了）。
+
+[实测]
+  _pipeline_targets(48000,24) 在"独占开、无设备"时返回
+    ('系统音频输出（由 HAL 决定）', ['独占是开着的，但当前没插小尾巴 —— 本次走系统输出', ...])
+  在"独占关"时只返回系统输出一条提示，不再提 USB。
+
+[第十三次：扫描缓存按"平台 + 设备 + 扫描根"分组（v2）]
+
+[问题] scan_cache.json 以前是一个纯数组（只有路径列表），没有任何"这批路径属于谁"的信息。
+  后果三类：
+    1) 跨平台必踩：Windows/Linux 读到 /sdcard/... 全失效，白扫一遍（几千首就是十几秒）
+    2) 同平台换存储也会踩：SD 卡没挂载 / 换挂载点，被误判成"别的系统留下的"，
+       原缓存被覆盖
+    3) 两台安卓设备共用同一个 App 目录（整包拷过去）：路径全能 stat 成功，
+       但内容根本不同，缓存命中等于用了别人的歌单
+
+[方案] 缓存文件升到 v2，按"平台 + 设备 + 扫描根"分组，一个组合一份，互不覆盖。
+  {
+    "version": 2,
+    "device": {platform, manufacturer, model, device, fingerprint_hash, storage_bytes},
+    "caches": {
+      "android-termux::vivo|V2020CA|PD2020::/sdcard/qqmusic,/sdcard/下载": {
+         "created": "...", "count": 96, "roots": [...], "files": [...]
+      }
+    },
+    "legacy": [ ...旧数组原样保留... ]
+  }
+
+[唯一标识怎么选]
+  进主键（必须稳定）：
+    platform   android-termux / linux / windows / macos
+    device     manufacturer|model|device（Android，getprop 读）
+               桌面端用 hostname 的稳定部分
+    roots      规范化后的扫描根（/storage/emulated/0 一律折成 /sdcard，去尾斜杠）
+  只做辅助标识（不进主键）：
+    fingerprint_hash  区分"同型号但不同系统版本"，放主键会让每次 OTA 分家
+    storage_bytes     区分"同型号不同机器/换分区"
+  不采用：android_id / ro.serialno（Termux 普通权限基本读不到，主键会时有时无）
+
+[读取逻辑]
+  1. 主键精确命中            -> 直接用
+  2. 同平台同设备、根有前缀关系 -> 当种子（SD 卡换挂载点），只补扫缺失
+  3. 别的平台/别的设备        -> 直接跳过，不删、不覆盖、不报警
+  4. 旧格式（纯数组）         -> 自动迁移成"当前设备+当前根"一份，原数组留 legacy
+  5. 全都没命中              -> 新扫一份，写新键
+
+[新增命令]
+  cache              概览：本机、当前键、命中条数与时间、总份数
+  cache list         列出所有键（含条数、创建时间），当前键标 ←当前
+  cache clear        只清当前键
+  cache clear all    清全部（legacy 保留）
+  cache rebuild      清当前键，下次启动重扫
+
+[实测]
+  · 旧数组 96 首 -> 首次 load 自动迁移：version=2、1 个键、legacy 保留
+  · 再 load 同一组根：reason=hit，96 首
+  · 换一组根：reason=miss（不再误用别人的缓存）
+  · 手工塞一个 windows 键后再 load：本机仍 hit 96 首，windows 那份原样保留
+  · cache 概览输出：本机 android-termux V2020CA / 当前键 / 命中 96 首 / 建于时间
+
+[改动文件]
+  utils/scancache.py（新增）：设备识别、根规范化、键计算、读写/迁移/清理/概览
+  utils/storage.py：save/load/clear_scan_cache 三个入口改为委托 scancache（保持旧签名）
+  core/engine.py：启动读缓存传 folder_paths，按 reason 打印命中方式；写缓存带 roots；
+                  ctx.scan_roots 供 cache 命令使用
+  module/system.py：新增 cache 命令
+
+[第十四次：错误捕获 + 日志采集 + 诊断包（report）]
+
+[动机] 只用"用户描述"定位问题太费劲。要能让用户：
+  开采集 → 复现 → 停采集 → 一键出包 → 直接贴 issue。
+
+[新增 utils/diag.py]
+  · 时间线：内存环形缓冲 500 条（含用户敲的每条命令），会话日志同时落盘
+  · 会话日志：logs/session-YYYYMMDD.log，超过 2MB 自动滚动成 .1
+  · 采集模式：log start 后额外写 logs/collect-YYYYmmdd-HHMMSS.log，
+    只保存这段时间，日志量可控
+  · 错误记录：logs/errors.log，带完整堆栈；install_hooks() 接管
+    sys.excepthook 与 threading.excepthook（不吞异常，原行为不变）
+  · 脱敏：$HOME、/storage/emulated/0、$TMPDIR 替换成占位符
+
+[新增命令]
+  log            状态（是否在采集、日志目录、记录哪些东西）
+  log start      开始采集（复现前打开）
+  log stop       结束采集
+  log open       看日志目录里最近的文件
+  report         打包成 zip 并打印可粘贴的摘要
+
+[诊断包内容]
+  summary.txt     版本/Python/平台/设备/DAC/档位/采样率/音量/重采样截止/采集状态
+  timeline.log    最近 500 条事件（含命令行）
+  errors.log      所有异常与堆栈
+  usb_sink.log / engine.log / mpv.log   各取尾部
+  collect.log     采集期间的日志（如果开了采集）
+  config/progress.json、config/dac_profiles.json   脱敏后
+  repro.txt       给用户写"怎么复现"的模板
+  输出位置：优先 /sdcard/Download，退而 /sdcard/下载，最后 logs/
+
+[接线（只加旁路，不动播放逻辑）]
+  run.py：启动时 install_hooks() + 记一条 boot 事件
+  core/engine.py：_dbg() 顺带写诊断时间线（用户命令、起播、切歌、EOF 都在里面）；
+                  启动提示新增一行引导：
+                  [日志] 遇到异常或想反馈问题：log start 开始采集 → 复现问题 →
+                  log stop → report 生成诊断包（可直接贴 issue）
+  utils/diag.py：未捕获异常时在 stderr 提示"已记录 + 怎么出包"
+
+[实测]
+  · log start → 写 collect-20261209-021007.log → log stop 正常
+  · report 生成 /sdcard/Download/audioplayer-report-20261209-021007.zip
+    内含 summary.txt / timeline.log / repro.txt / usb_sink.log / engine.log /
+    config/progress.json / config/dac_profiles.json
+  · 人为抛 ValueError：errors.log 末行记录到 "ValueError: 测试异常"
+
+[隐私与体积]
+  · 只收日志与设置，不含音频内容、不含账号信息
+  · 路径脱敏；单个日志文件导出时最多取 512KB 尾部；会话日志 2MB 滚动
+  · 采集由用户显式 start/stop，不会在后台悄悄长时间写盘
+
+[第十五次：桌面平台的兼容边界（Windows / Linux 做，macOS 只求能放）]
+
+[背景] Android 那 22 项设置混着三种性质，不能一股脑搬到桌面。
+
+[分类]
+  一、纯 USB 传输层，桌面无对应物（不兼容，也不需要）：
+      usb_micro_level / usb_micro_hz / usb_urb_count / usb_lead_ms
+      ex_force（抢占内核驱动）/ usb_warmup（借系统输出预热）
+      桌面由系统音频栈排包，没有 URB、没有 alt、谈不上抢占
+  二、通用播放策略（桌面同样有意义，已接上）：
+      usb_rate_lock  -> mpv --audio-samplerate
+      audio_buffer  -> mpv --audio-buffer
+      perfect       -> mpv --audio-format=s32（+ 采样率锁）
+      音量          -> Linux amixer / Windows 端点音量（原有实现）
+      resample_cutoff -> 走我们自己的 ffmpeg 时同样生效
+  三、设备选择与档案（机制复用，键按平台各算）：
+      Android: 0020:0b21（vid:pid）
+      Windows: windows::wasapi/{uuid}
+      Linux  : linux::alsa/hw:1,0
+
+[改动]
+  1. usbdac.current_dac_key() 改成平台感知：
+     非 Termux 后端时返回 "<platform>::<设备标识>"，
+     于是 dac_profiles.json 在桌面上也是"一个端点一份配置"，不与手机串用。
+  2. exclusive.mpv_args() 补上桌面能吃的两项：
+     采样率锁 -> --audio-samplerate=N
+     音频缓冲 -> --audio-buffer=X（perfect 已带 samplerate 时不重复加）
+     实测（模拟 alsa 后端）：
+       ['--ao=alsa', '--audio-device=alsa/hw:1,0', '--audio-buffer=0.50']
+       加 perfect 后：追加 '--audio-format=s32', '--audio-samplerate=44100'
+  3. 界面标注不适用项：
+     usb 状态卡新增一行 "后端 : <backend_note>"；非 Termux 后端时提示
+     "微帧档位 / URB / 提前量 / force 抢占 / 预热 只在 Android 直连模式下有效"；
+     set-usb micro 在桌面后端直接回一句"调了也不会有变化"并退出。
+
+[macOS]
+  按要求只求能播放：detect_backend() 对 darwin 返回 none，走系统默认输出，
+  不启用独占、不额外写代码。核心音频 hog mode 暂不做。
+
+[结论]
+  · 只有 Android 需要编译 C（tools/usbsink.c / usbprobe.c，仅在 Termux 编译）
+  · Windows 走 mpv 的 WASAPI 独占，Linux 走 ALSA hw:，都不需要编译任何 C
+  · 桌面能把"采样率锁 / 缓冲 / 位深 / 音量 / 按设备分档"这套用起来，
+    但 URB/微帧/抢占那套本来就是 Android 专属
+
+[第十六次：提示词通用化 + help 覆盖核对]
+
+[1] 提示词通用化（不再是"专为某一台设备写的"）
+  用户可见文案里的"小尾巴"、"这枚设备"等改成中性说法（USB 声卡 / USB 音频设备 / 当前设备）：
+    utils/usbdac.py   "把小尾巴拔下来再插上" -> "把 USB 声卡拔下来再插上"
+                      "没有检测到 USB 设备（小尾巴插好了吗？）" -> "…（设备插好了吗？）"
+    core/scanner.py   "当前没插小尾巴" -> "当前没有 USB 音频设备"
+    core/player.py    "这枚小尾巴不提供硬件音量" -> "当前设备不提供硬件音量"
+                      "还没探测过本机这枚设备的真实拓扑" -> "当前设备"
+    core/engine.py    "检测到小尾巴插入" -> "检测到 USB 音频设备插入"
+    module/system.py  占用/恢复/探测失败等提示统一改成 USB 声卡/设备
+  另外把 USB_ONLY_RATES 里那句写死型号的注释改成通用描述
+  （"老款 CX31993：1ms 粒度下只认 44.1k（微帧档不受限）"）。
+  代码内注释保留原有历史说明，不改（那些是给维护者看的）。
+
+[2] help 覆盖核对
+  用 registry 统计：主命令 27 个，help 里显示 27 个，缺失 0。
+  help set 分类下额外补了两块说明（以前只列命令名，用户得自己猜子命令）：
+    日志与诊断：log / log start / log stop / log usb 60 / report
+    扫描缓存  ：cache / cache list / cache clear [all] / cache rebuild
+  USB 区补上：usb dacs / usb defaults / usb forget
+  命令描述本身也补了子命令提示，例如：
+    log    : 日志采集（log | log start | log stop | log usb 60）
+    cache  : 扫描缓存（cache | list | clear [all] | rebuild）
+
+[3] 顺带修掉两处"提示与实际不符"
+  · perfect 的描述从"不重采样不做任何处理"改成
+    "位深按设备能力顶格，采样率优先跟随源"（锁定优先的规则已经变了）
+  · usb 命令描述从"（实验性）"改成"（开关 / 预热 / 发包档位 / 缓冲）"
+
+[结论]
+  功能项与 help 已对齐，文案不再绑定单一设备型号，
+  后面就等别人反馈再按 report 包定位。
+
+[第十七次：日志与诊断归到 sys 分区]
+
+  把 log 与 report 从 set 分区移到 sys：
+    sys : rescan / refresh / compat / log / report
+    set : usblist / usbuse / audio / perfect / vol / cache / usb
+  help.py 新增 SYS_HELP 块，"日志与诊断"说明只在 help sys / help all 的 sys 段显示。
+  核对：主命令 27 个，help 显示 27 个，无缺失。
+
+[第十八次：ls -all 长列表把提示符粘进列表行]
+
+  现象：ls -all 列出全部曲目时，个别行变成 "song_00.mp3♬ > "，
+        提示符被拼进列表行尾，和"当前这首"的记号混在一起，看不出哪行是正在播放。
+
+  原因（复现脚本见 ~/agent_work/t/t_prompt.py，把终端写操作放慢到 150ms/次即稳定复现）：
+    1. print() 是分两次 write 的（正文一次、"\\n" 一次）。
+    2. prompt-guard 线程只看 "最后写入时间 >= 0.1s" 就补提示符，
+       慢终端上一次 write 阻塞就可能超过 0.1s，于是它抢在这两次 write 中间写入了 "♬ > "。
+    3. 输入线程在命令刚被取走时就画提示符（为的是允许提前输入），
+       命令还在滚屏，于是整段长输出期间提示符被反复补上、又被下一次 write 擦掉。
+
+  修法（core/engine.py，全部是排版层，不动播放逻辑）：
+    a. 新增 _OUT_LOCK（RLock）：所有输出与"画/擦提示符"共用一把锁，彼此不插队。
+    b. 新增 _PROMPT_STATE['busy']：dispatch() 包一层，命令执行期间为 True，
+       guard 不补提示符；输入线程画提示符前也先等 busy 落下（最多等 60s 兜底）。
+    c. 记录光标列 col / 提示符起始列 pcol：擦除时若提示符独占一行用 "\\r\\033[K"，
+       若是粘在别人行尾则只 "\\033[K"（清到行末），不会连前面的正文一起抹掉。
+    d. _show_prompt() 抢锁后二次确认（busy / visible / waiting），
+       消除"刚按回车 guard 又补一个提示符"的抢跑。
+    e. 按回车时把 waiting=False、visible=False 放进同一把锁里原子完成。
+
+  顺带（module/playlist.py）：列表里"当前这首"的记号 ♬ 改成 ▶，
+    原因是提示符本身是 "♬ > "，两种 ♬ 在长列表里撞脸。
+    记号集中到 NOW_MARK / BLANK_MARK 两个常量，想换回来只改这两行。
+    pls 列表里的当前歌单记号同样改成 ▶。
+
+  验证：真机 pty 跑 run.py，喂 ls -all / pl show ... all / quit，
+        "♬ 不在行首"的行数 = 0；列表结束后的提示符仍在最后一行。
+
+[第十九次：清理弃用/废代码]
+
+  手段：pyflakes + vulture + 自写的 AST 引用扫描（~/agent_work/t/deadcode.py、dup.py），
+        只删"全项目零引用"的东西，删完 compileall + 真机 pty 冒烟（ls -all / info /
+        audio / audio resample / usblist / help all / pl / quit）异常行 = 0。
+
+  已删除（净减 101 行）：
+    utils/usbdac.py  get_micro_profile() ×2（第一份被同名覆盖；第二份引用根本不存在的
+                     MICRO_EXTRA，一调就 NameError）、set_micro_extra()、get_micro()、
+                     set_micro()、reset_rate_memory()、reset_usb_failure()
+    utils/exclusive.py   get_hw_volume()          12 行，Windows WASAPI 读硬件音量，从未接线
+    utils/dacprofiles.py effective_settings()      9 行
+    utils/storage.py     clear_scan_cache()        4 行（engine.py 里那行导入一起删）
+    utils/usbaudio.py    device_hint()             3 行 + 没用的 import subprocess
+    core/engine.py       文件正中间那句重复的 import os/sys/queue/threading/time/random
+                         （文件头已有；random 只在重复块里，于是补进文件头）、disk_all 变量
+    core/scanner.py      两段"只 import 不干活"的 try 块 + 没用的 exclusive
+    utils/compat.py      b = x.detect_backend()、real = u.__dict__ 两个占位变量
+    module/system.py     usblist 里多余的 usbdac 导入、一个没有占位符的 f-string
+
+  顺手修掉的真 bug（不是精简，是扫描时撞见的）：
+    module/system.py cmd_audio 里用了 usbdac.get_resample_cutoff() / set_resample_cutoff()，
+    但这个函数从头到尾没 import 过 usbdac —— 敲 audio resample（不带参数）必然 NameError。
+    已在函数开头补 from utils import usbdac。
+
+  看着像废代码、其实不能删的（记一笔，免得以后又有人来删）：
+    · module/__init__.py / run.py:45 / tools/compat_check.py:14 的 import module：
+      靠导入副作用注册命令，删掉整台播放器一条命令都没有。pyflakes 一定报 unused。
+    · core/config.py、utils/compat.py 里的 import mutagen：包在 try 里做"装没装"探测。
+    · core/player.py 的 _suspend_process/_resume_process/_popen_kwargs 各两份：
+      Windows(ntdll) / POSIX(signal) 两个分支，不是重复定义。
+    · utils/usbdac.py 里 UsbSink 与 UsbPlayback 的同名方法：两个类，不是重复。
+    · core/player.py "老方案（root + ALSA，已废弃，兜底用）"：仍在兜底路径里用。
+    · utils/usbdac.py 的 sensor/微帧相关 MICRO_LEVELS 一套还在用（set_micro_level 等）。
+
+  待定（没动，等你拍板）：
+    utils/usbdac.py probe_profile()  36 行：
+        和现行的 request_permission() + _profile_from_text() 是同一件事的旧实现
+        （少了重试、解析更宽松），现在没有任何调用点。
+    utils/usbdac.py remember_caps()  28 行：
+        只被 probe_profile() 调，所以同样够不着。里面那段"探测完按能力补默认参数、
+        UAC1 强制 1ms 发包"的逻辑其实有点用 —— 要么删，要么接到 request_permission()
+        成功之后调一次，二选一。
+
+[第二十次：项目自包含 —— bin/<ABI>/ 预编译产物 + 自带 libusb]
+
+  背景：原来编译产物放在 ~/audioplayer_usb/bin，和项目分家：换手机要重编、
+        备份要打包两处、发给别人还得教他装 clang。目标是"打包 audioplayer
+        一个文件夹就是完整项目"。
+
+  先说结论（静态链接这条路的实测）：
+    · Termux 的 clang 没有静态 C 运行库：$PREFIX/lib 里只有 crtbegin_dynamic.o
+      和 crtbegin_so.o，没有 libc.a / crtbegin_static.o，
+      连 int main(){} 都过不了 -static（ld.lld: cannot open crtbegin_static.o）。
+    · libusb 包只提供 libusb-1.0.so，没有任何 .a；pkg-config --static 也只给 -lusb-1.0。
+    → 所以 -static 在 Termux 上必然失败，只能"动态链接 + 自带 .so"。
+
+  改了这些：
+  1) tools/build.sh 重写
+     · 自动按 uname -m 选 ABI 目录：arm64-v8a / armeabi-v7a / x86_64 / x86，
+       也可以手动 bash tools/build.sh armeabi-v7a
+     · 产物直接落在项目内 bin/<ABI>/
+     · 先试一次 -static，成功就用（换到有静态库的环境能自动享受），
+       失败回落动态并打印原因；STRICT_STATIC=1 则失败即退出
+     · usbprobe 编不过时提示 pkg install libusb
+     · 把 $PREFIX/lib/libusb-1.0.so* 复制进 bin/<ABI>/lib/（BUNDLE_LIBUSB=0 可关）
+     · usbsink-launch 改成自定位：SELF_DIR=$(dirname "$0")，整个 bin/<ABI>/ 可整体搬走，
+       不再写死家目录；目录里有 lib/ 就自动加进 LD_LIBRARY_PATH
+     · 编译完自动"安装"到家目录副本（见下）
+
+  2) /sdcard 是 noexec —— 这是这次最关键的发现
+     项目在 /storage/emulated/0 上，chmod +x 不生效、文件根本执行不了
+     （实测 ./usbsink → Permission denied）。
+     所以分成两份：
+       bin/<ABI>/            仓库里那份（进 git，随项目分发，不执行）
+       ~/.local/share/audioplayer/bin/<ABI>/   真正执行的副本（chmod 755）
+     utils/usbdac.py 新增 abi_name() / project_bin_dir() / runtime_bin_dir() /
+     _sync_from_project() / bin_dir() / ensure_bin()：
+       · bin_dir() 顺序：USBDAC_BIN_DIR 环境变量 → 项目里有就同步到家目录并返回家目录
+                          → 老位置 ~/audioplayer_usb/bin（老用户不用重编）→ 默认家目录
+       · 同步按 大小+时间 判新旧，没变就不复制；每次启动都会做（成本是几次 stat）
+       · run.py 启动时调一次 ensure_bin()，缺产物就记进 diag 事件
+       · with_lib_env()：bin/<ABI>/lib 里有 .so 就把 LD_LIBRARY_PATH 指过去，
+         _probe_cmd()（usbprobe）和 UsbPlayback._env()（usbsink）都走它
+         —— usbprobe 因此不需要用户自己装 libusb；系统里有 libusb 时也照常优先系统
+
+  3) 路径收敛（不再散落硬编码）
+     · usbdac._SINK_PATS：新位置 + 老位置都 pkill，sweep_sinks() 两个都扫
+     · module/system.py 的 usb cleanup：pgrep 用 os.path.join(usbdac.BIN_DIR, 'usbsink')
+     · tools/usbtest.sh：启动壳路径改成问 python（usbdac.LAUNCH），带兜底
+     · tools/usb_guard.sh：残留匹配串改成 audioplayer[^ ]*/usbsink，新旧位置都认
+
+  4) 新增 README.md / .gitattributes / .gitignore
+     · README：依赖、USB 独占怎么用、静态链接为什么走不通、目录结构、换手机怎么搬
+     · .gitattributes：bin/** binary（二进制不做换行转换），源码统一 LF
+     · .gitignore：logs/、progress.json、scan_cache.json、*.json 设备档案、__pycache__
+
+  5) logs/ 其实早就在项目里了（utils/diag.py 的 LOG_DIR = _ROOT/logs），
+     这次只在 .gitignore 里排除，不跟源码一起进仓库。
+
+  6) 顺手：~/readpicture/readpic.py 的 --max-tokens 默认值 6000 → 20000。
+     deepseek-v4-flash 会先"深度思考"，思考 token 也算进 max_tokens，
+     6000 会被思考全吃光、正文返回空字符串（实测 6 张截图全部空回复）。
+
+  验证：
+    · 删掉 bin/ 和家目录副本，从零 bash tools/build.sh → 产物进项目、副本进家目录、
+      usbprobe 带 libusb、usbsink 直接可跑（报"没有拿到设备 fd"，说明执行成功）
+    · 真机 pty 冒烟：usb / usblist / ls -all / quit 无异常
+    · tools/usb_guard.sh、tools/usbtest.sh 语法与运行正常
+
+[第二十一次：既没产物又没 libusb 时的自举 + 退路]
+
+  需求：用户手上既没有 bin/<ABI>/ 的预编译产物、也没装 libusb 时，
+        先用 apt（不是 pkg）装 libusb，装完就现场编译；
+        连下载都失败就提示用户自己下 libusb，并退回系统输出、不用 USB 相关功能；
+        但不能把 Windows / 桌面 Linux 也拦了（那边不需要 libusb）。
+
+  实现（utils/usbdac.py 新增一节"依赖自举"）：
+    · is_termux()       只在 Termux 上做这些事，其它平台直接返回，不 apt 不编译
+    · libusb_present()  自带库（bin/<ABI>/lib/）或 $PREFIX/lib 里有 libusb-1.0.so* 就算有
+    · compiler_present() gcc / clang / cc 任一个存在
+    · _apt_install()    用 apt（没有 apt 才退 apt-get）；-y + DEBIAN_FRONTEND=noninteractive；
+                        第一次装失败会先 apt update 再装一次；全程带超时
+    · auto_build()      跑 tools/build.sh（cwd=项目根），成功后 ensure_bin()
+    · ensure_ready()    缺 libusb 就 apt 装、缺 clang 也一起装、然后编译、再复查；
+                        失败时打印三条自救路径（apt install libusb / 把 .so 放进
+                        bin/<ABI>/lib/ / 直接下仓库里对应架构的预编译产物），
+                        并明确写"USB 独占这次不用，播放继续走系统输出（不影响出声）"
+
+  接线（三处，都是"要用 USB 时才补"，不打扰普通播放）：
+    · usb on        先 ensure_ready()，失败就提示并 return，不写 enabled
+    · usb test      同上
+    · 启动时 _usb_autostart()：上次开着独占但这次缺组件（换手机/清过家目录）→
+      ensure_ready()，还不行就 disable_usb_session() 并提示"本次运行改用系统输出"
+
+  验证（三种场景都跑过）：
+    1. 删掉 bin/ 和家目录副本、libusb 已在 → 自动编译 + 同步，✓ 就绪
+    2. 再假装没装 libusb（monkeypatch）→ "缺少 libusb，正在用 apt 安装… ✓ 装好了" → 编译成功
+    3. 假装 apt 失败 → 打印三条自救路径 + "退回系统输出"，返回 False；播放不受影响
+    4. 假 is_termux()=False（等价 Windows/桌面）→ 不 apt、不编译，只返回原因
+
+[第二十二次：不再往 bin/<ABI>/lib 里塞 libusb，直接用系统的]
+
+  意见：pkg install libusb 装下来的本来就是完整一份，没必要再复制到产物目录里。
+  于是改回"用系统那份"。
+
+  utils/usbdac.py
+    · 新增 system_libusb_present()：看 $PREFIX/lib 里有没有 libusb-1.0.so*
+    · with_lib_env() 规则反过来：
+        系统有 libusb            → 不动 LD_LIBRARY_PATH（用系统的）
+        系统没有、bin/<ABI>/lib 里有 → 才把 LIB_DIR 加到最前面
+        两边都没有               → 什么都不加（后面 ensure_ready 会去 apt 补）
+    · 顺手删掉了一份重复定义的旧 with_lib_env()（后定义覆盖前者，
+      之前那次改动其实没生效，这也是"设了却还在用自带库"的原因）
+
+  tools/build.sh
+    · 默认不再复制 libusb；只有 BUNDLE_LIBUSB=1 才复制（留给实在装不了包的人）
+    · 默认模式下会 rm -rf "$OUT/lib"，把以前搬进去的旧 .so 清掉，免得抢系统的
+    · 结尾提示按实际情况打印：用系统那份 / 用自带那份 / 系统还没装
+
+  README.md 第 34、46、54、65、68 行对应的说法跟着改了（完整版你还要自己写，
+  这里只保证不至于说反）。
+
+  验证：
+    · 清空 bin/ 和家目录副本后 bash tools/build.sh →
+        "✓ usbprobe（依赖 libusb-1.0.so）" + "· libusb 用系统那份"
+        项目内和家目录都只有 usbsink / usbsink-launch / usbprobe，没有 lib/
+    · BUNDLE_LIBUSB=1 → 又把 lib/ 生成出来；再跑一次默认 → lib/ 被清掉
+    · with_lib_env() 在系统有 libusb 时返回的 LD_LIBRARY_PATH 是 None（之前会指到自带库）
+    · usbprobe 直接跑正常（加载系统 libusb）；set-usb on 走通，提示"没有检测到 USB 音频设备"
+
+[第二十三次：装了产物、但 libusb 被卸掉时没自动补，直接 CANNOT LINK]
+
+  现象（用户实拍）：
+    apt remove libusb 之后跑播放器，set-usb on →
+      检测到 1 个可访问设备: /dev/bus/usb/001/002
+      CANNOT LINK EXECUTABLE ".../bin/arm64-v8a/usbprobe": library "libusb-1.0.so" not found
+      ✗ 开启失败: CANNOT LINK EXECUTABLE ...
+    既没自动装 libusb，也没自动编译 —— 上一版 ensure_ready 根本没被触发。
+
+  根因：
+    have_tools() 只检查三个产物文件在不在，不检查 usbprobe 真的能不能加载。
+    产物在 → have_tools() 返回 True → ensure_ready() 第一句就 return ok，
+    后面的 apt / 编译逻辑全被跳过，等到真正调 usbprobe 才炸。
+
+  修法（utils/usbdac.py）：
+    1. missing_binaries()：抽出来单独判断缺哪些产物
+    2. probe_needs_libusb()：读 usbprobe 二进制里有没有 'libusb-1.0.so' 字符串
+       （-static 编出来的不会带这个串，就不会误判成"缺库"）
+    3. have_tools() 增加一条：产物都在、但 usbprobe 动态链接 libusb 且系统/自带都没有
+       → 返回 False + "缺少 libusb-1.0.so（usbprobe 动态链接它，装上就好：apt install libusb）"
+       —— 这样 ensure_ready() 才会真正跑起来
+    4. ensure_ready() 改为"缺什么补什么"：
+         产物缺 → 需要编译（顺带检查 clang）
+         只是缺库 → 只 apt 装库，不重新编译（省时间，也不折腾产物）
+    5. _explain_failure()：把 CANNOT LINK EXECUTABLE / libusb 翻译成中文说明
+    6. request_permission()：万一跑到一半库被卸了，撞上 cannot link → 自动
+       ensure_ready(verbose=False) 补一次再重试（只重试一次）
+
+  验证（这台机器上的真环境，libusb 确实被我 apt remove 了）：
+    A) 产物在 + libusb 被卸：
+         set-usb on →
+           缺少 libusb，正在用 apt 安装…
+           ✓ 装好了：libusb
+           ✓ USB 独占已就绪（~/.local/share/audioplayer/bin/arm64-v8a）
+           检测到 1 个可访问设备: /dev/bus/usb/001/002
+           设备 06cb:1594 CX31993+MAX97220（UAC2）      ← 一路走通，不再报 CANNOT LINK
+    B) 产物和 libusb 都没有（rm -rf bin + rm 家目录副本 + apt remove libusb）：
+           缺少 libusb，正在用 apt 安装… ✓ 装好了
+           正在编译 C 产物（tools/build.sh）… ✓
+           ✓ USB 独占已就绪
+    C) 都齐的时候：ensure_ready() 立刻返回 ok，不装不编（没有多余输出）
+
+[第二十四次：pl 支持"歌单内挪位置"，默认歌单不许改名/挪位，数字歌单名的歧义]
+
+  一、新增两种写法（都在"当前歌单"内部挪，不是复制到别的歌单）
+        pl add 5            → 把正在放的这首挪到第 5 位
+        pl 3 add 5          → 把第 3 首挪到第 5 位
+      add 前面没写位置 = 当前这首；写了位置 = 那一首。
+      实现：_intra_move_args() 识别形态 → _do_intra_move() 调 playlists.move_track()，
+      返回 ('pl_reordered', 歌单名)，由 core/engine.py 已有的分支把内存列表同步成新顺序
+      （正在放的那首不会断，skip_restart=True）。
+
+  二、默认歌单（扫描器生成的全集）锁死
+        · pl rename 默认 xxx   → 拒绝
+        · pl mv 默认 -n1 2     → 拒绝
+        · pl add 5 / pl 3 add 5（当前歌单是默认）→ 拒绝
+      理由：默认歌单是扫描结果，改名字/改顺序会和下次扫描打架。
+      文案统一走 pl_default_locked，并顺手告诉用户"想排序就 pl new 建自己的歌单"。
+
+  三、用户提的坑：歌单要是就叫 1 / n1 怎么办（两个选项冲突）
+      规则（写进 help）：
+        · #3 一律按"位置"算（强制写法，永远不会被歌单名抢走）
+        · 两段式 pl add 5：如果正好有歌单叫 5 → 按"加到歌单 5"（老语法，最不误伤），
+          同时提示"想按位置挪请写 pl add #5"
+        · 三段式 pl 5 add 2：老语法要求 4 段（源歌单 位置 add 目标），3 段没有别的解释，
+          所以一律按"挪位置"，只多打一行提醒
+        · 建歌单时如果名字是纯数字 / 以 -n 开头 / 叫 add 或 a，创建成功后额外提示一句
+          "用位置时请写 #"
+
+  四、验证（离线 dispatch + 真机 pty 各跑一遍）
+        · 自定义歌单：pl add 1 / pl 5 add 2 / pl 1 add 1（无变化）/ pl 99 add 1（越界）
+          → 顺序正确，action 都是 pl_reordered
+        · 默认歌单：pl add 1、pl 3 add 1、pl rename 默认 x、pl mv 默认 -n1 2 全部被拒
+        · 有歌单叫 1：pl add 1 → 提示 + 按歌单处理；pl add #1 → 按位置；
+          pl #3 add #1 → 按位置；pl 5 add 2 → 按位置（没有同名歌单时不用 #）
+        · 老语法没被改坏：pl add 测试单 -n1,2、pl 1 2 add n1、pl mv 测试单 -n1 bottom
+        · help 里新写法排在 pl add 组后面，读起来不突兀
+
+[第二十五次：sys 新增减量扫描 prune（只删不增）]
+
+  需求：以"默认列表已有的条目"为依据，检查每个音频还在不在、还能不能读，
+        坏的/没了的从列表里删掉；另外给一个可选开关决定要不要管视频。
+
+  命令（sys 分类）
+    prune / pn / shrink / 减量扫描 / 清理失效
+      prune                 只查默认列表里的音频
+      prune -v              视频也算媒体：列表里的视频一起校验，根目录新视频收进列表
+      prune [路径...] [-r]  收视频时用的范围（校验范围始终是"默认列表已有的"）
+
+  有效性的判定（core/scanner.py verify_media）
+    1) 文件不存在 / 不是普通文件        → 不存在
+    2) 0 字节                           → 空文件
+    3) mutagen 能打开且 length > 0      → 正常（音频最快的判法）
+    4) 视频，或 mutagen 认不出的容器    → ffprobe 读时长，读不出来算损坏
+    没有 ffprobe 时第 4 步放行（宁可漏删，也不误删）
+
+  删的时候删三处（core/engine.py _prune_media）
+    · 默认列表 ctx.default_files（= 扫描缓存，save_scan_cache 落盘，不重建整库）
+    · 当前播放列表 files（可能是自定义歌单，只移除坏条目，不动其它）
+    · 所有自定义歌单里指向坏文件的条目（否则点了就报错）
+    正在播放的那首如果被判坏：不打断（文件已经打开），只提示"这首放完就没了"
+
+  -v 的语义写清楚：音频仍然"只减不增"，只有视频会往列表里收
+    （_prune_add_videos()：扫根目录 → 只挑视频 → 校验通过才加）
+
+  性能：一开始串行 96 首要 15.4s（160ms/首，都是 /sdcard 上的小文件读取），
+        看着像卡死。改成 ThreadPoolExecutor（2~8 线程，纯 I/O）后 4.86s，
+        进度行仍然是同一行覆盖；线程池异常时自动退回串行，不拿功能换速度。
+
+  顺带：core/config.py 加 VIDEO_EXTENSIONS（mp4/mkv/avi/webm/mov/flv/ts/m4v/...），
+        平时的扫描（rescan/refresh）照旧只认音频，只有 prune -v 才碰视频。
+
+  验证
+    · 造了 6 项：2 首正常 + 0 字节 + 截断的 mp3 + 不存在的 + 坏 mp4
+      → 删掉 4 项，默认列表剩 2 项，返回的 index 指向当前这首（位置 12.5 保持）
+    · 再跑一遍 → "96 项全部正常，没有删除任何条目"（真机 96 首）
+    · prune -v：根目录里没进列表的 extra.mkv 被收进默认列表，音频没被加进来
+    · 真机 pty：help sys 能看到 prune；sys-prune 全程跑完并给出结果
+    · 途中发现 ffmpeg 造测试视频时会死等 stdin —— 测试里加 -nostdin/DEVNULL 解决
+      （产品代码不涉及 ffmpeg 编码，不受影响）
+
+[第二十六次：prune 明确"不删文件"；视频扫描改成全局开关（默认关）]
+
+  一、提示：减量扫描不动文件
+    prune 开头那一行下面固定多打一句：
+      （只从列表和缓存里移除条目，不会删除磁盘上的文件）
+    结束语也改成"从列表移除 N 项 … 磁盘上的文件一个都没删"；
+    "正在播放的那首被判失效"的提示也补了"文件本身没删"。
+    命令描述改成：
+      prune (pn) : 减量扫描——只从列表移除、不新增、不删文件
+
+  二、视频扫描 = 全局开关，默认关
+    原来只有 prune -v 这种"单次"开关，用户要的是全局的：
+    · utils/storage.py   DEFAULT_SETTINGS 增加 "scan_video": False，
+                         新增 video_scan_enabled() / set_video_scan()，
+                         ensure_progress_file() 会自动补上这个键
+    · core/scanner.py    _lib_exts()：全局开着就 = 音频 + 视频 扩展名，否则只有音频；
+                         get_audio_files(root, recursive, video=False) 全部走它 ——
+                         于是启动扫描 / rescan / refresh / 增量扫描 全都跟着变
+                         （video=True 仍然强制包含视频，给 prune -v 用）
+    · prune             video 参数 = 命令行 -v 或 全局开关，任一为真就连视频一起校验
+    · 新命令 set-media（别名 媒体）
+         set-media                看当前状态
+         set-media video on|off   开/关全局视频扫描
+      开的时候会提醒：之后的扫描才收视频，已有列表不会自动补（要 rescan / refresh）；
+      关的时候提醒：已收进列表的视频不会自动移除（要清可以用 sys-prune）。
+    · help：sys 段补了 media 的说明，set 段的 media 命令自动出现在 help set 里
+    · core/config.py 的 VIDEO_EXTENSIONS 保持原样（mp4/mkv/avi/webm/mov/flv/ts/m4v/...）
+
+  三、验证
+    · media video 开 → get_audio_files 立刻多出 vid.mp4；关 → 又只剩音频
+    · 全局开着时 prune 不带 -v 也会打印"（含视频）"并校验视频条目
+    · 真机 pty：help set 里有 media；set-media 面板显示"视频扫描: 关（默认关）"；
+      sys-prune 输出带"不会删除磁盘上的文件"，96 项全部正常
+    · progress.json 里 scan_video 默认 false（不是缺键）
+    · 编译通过、pyflakes 无新增
+
+[第二十七次：音频信息里补"位深链路"（重采样那段旁边）]
+
+  重采样那一段已经把"源采样率 → 实际输出"写清楚了，但位深只零散出现在
+  "音轨 24 bit"和"信号处理 解码格式 s32"两处，看不出从源到输出经过谁。
+  现在在重采样下面补一条同构的链路：
+
+    重采样 / 位深
+      重采样   : 源 48 kHz，实际输出由系统音频栈决定（可能由 HAL 重采样）
+      位深链路 : 源 24 bit → 解码 s32（32 bit 整型） → Android 混音器 / HAL
+                 （常见 16 或 24 bit，具体由系统决定） → 输出 由设备决定
+      最终输出 : 系统音频输出（由 HAL 决定）
+
+  实现（core/scanner.py）
+    · 新增 _bits_stage(src_bits, out_bits, sample_fmt, is_usb, alt)
+      解码格式用 ffprobe/mutagen 给的 sample_fmt 翻译成人话
+      （s16/s24/s32/flt/fltp/dbl…，分平面的标出来）
+    · _pipeline_targets() 多返回一份细节 {'usb': bool, 'alt': N}，
+      调用点只有 print_pipeline_info 一处，一并改掉
+    · 三种情形分别措辞：
+        USB 独占且位深一致   → 源 24 bit → 解码 s32 → USB 声卡 24 bit（alt 1）→ 输出 24 bit
+        USB 声卡吃不下       → … USB 声卡 24 bit（设备吃不下 32 bit，降位）→ 输出 24 bit
+        源位深低于声卡       → … USB 声卡 32 bit（补零升位，不会多出信息）→ 输出 32 bit
+        系统输出             → … Android 混音器 / HAL（常见 16 或 24 bit，具体由系统决定）
+                                 → 输出 由设备决定
+    · 段标题从"重采样"改成"重采样 / 位深"（messages.json 的 audio_resample）
+
+  为什么系统输出那条不写死数字：mpv 走 AAudio 交给 Android 混音器，
+  真正混到几位是 HAL 决定的，我们看不到 —— 宁可写"由系统决定"，也不编一个 16/24。
+
+  验证
+    · 真机 info/起播输出：FLAC 24 bit 48 kHz → 位深链路按上面格式打印
+    · _bits_stage 单测 5 组：24bit 系统输出 / 16bit 系统输出 /
+      24bit→USB24（alt 1）/ 32bit→USB24（降位）/ 16bit→USB32（升位）措辞都对
+    · 编译通过、pyflakes 无新增
+
+[第二十八次：位深链路里的"混音器"不再写死 Android]
+
+  自查发现的问题：上一版 _bits_stage() 把系统输出那一段固定写成
+    Android 混音器 / HAL（常见 16 或 24 bit，具体由系统决定）
+  但这是跨平台项目：Windows 走 WASAPI、桌面 Linux 走 ALSA/PulseAudio，
+  照抄"Android 混音器 / HAL"就是错的。
+
+  改法（core/scanner.py）
+    · 新增 mixer_stage() -> (标签, 是否独占直通)，按 utils.exclusive 判断：
+        已有独占配置 wasapi → 'Windows WASAPI 独占（--audio-exclusive，绕过系统混音器）'  (独占)
+        已有独占配置 alsa  → 'ALSA 直通（<设备>，绕过 PulseAudio/PipeWire）'          (独占)
+        平台 termux        → 'Android 混音器 / HAL（AudioFlinger → HAL）'
+        平台 wasapi        → 'Windows WASAPI 共享混音器（系统混音，位深由混音器决定）'
+        平台 alsa          → 'PulseAudio / PipeWire 混音器（直连 ALSA 时按 hw 位深）'
+        其它               → '系统音频栈'
+    · 新增 mixer_short_name()：'Android 音频栈' / 'Windows WASAPI' /
+      'PulseAudio/PipeWire' / 'ALSA 直通'，给一句话提示用
+    · _bits_stage() 用这两个函数，独占时补一句
+      '输出 由设备/驱动位深决定（不经过系统混音器）'，
+      共享混音时写 '输出 由设备决定（系统混音位深看不到）'
+    · 另外两处 Android 硬编码一起改成按平台：
+        "重采样 : 源 48 kHz，实际输出由系统音频栈决定（可能由 HAL 重采样）"
+          → "实际输出由 <平台混音器> 决定（可能被它重采样）"
+        "最终输出 : 系统音频输出（由 HAL 决定)" → "（由 <平台混音器> 决定）"，
+          独占时改成 "（<后端> 直通，位深由设备决定）"
+        "交给 Android 音频栈（…）" → "交给 <平台混音器>（…）"
+
+  实测
+    Termux 真机：位深链路 = 源 24 bit → 解码 s32 → Android 混音器 / HAL
+                 （AudioFlinger → HAL） → 输出 由设备决定（系统混音位深看不到）
+                 重采样 = 源 48 kHz，实际输出由 Android 音频栈 决定
+    伪造平台标签各跑一遍：
+      Windows 共享 → … → Windows WASAPI 共享混音器 → 输出 由设备决定（…）
+      Windows 独占 → … → Windows WASAPI 独占（--audio-exclusive）→ 输出 由设备/驱动位深决定
+      Linux  直通  → … → ALSA 直通（hw:1,0） → 输出 由设备/驱动位深决定
+    USB 独占两条（24→24、32→24 降位）措辞不变
+    编译通过、pyflakes 无新增、冒烟无异常
+
+  另：信号处理那行"解码格式: s32"按你说的先留着，没合并。
+
+[第二十九次：v1.3.1 启动崩溃（RecursionError）—— _settings 与 current_dac_name 互递归]
+
+  用户报告（~/readpicture 里的 errors.log）：
+    2026-12-09 19:35 / 19:41 各崩一次，崩溃点都在启动时那句
+      print('  [输出] ' + _out.summary_line())
+    调用链：
+      summary_line -> usbdac.perfect_enabled -> _settings
+        -> dacprofiles.ensure_device(key, name=current_dac_name(), ...)
+        -> current_dac_name -> get_profile -> pick_device -> _settings
+        -> …… 无限循环 -> RecursionError
+    第二次是用户按 Ctrl+C 才结束的（栈底 KeyboardInterrupt 停在 termux-usb 子进程里）。
+
+  为什么会触发（三个条件同时满足）：
+    1) settings.usb_vidpid 有值（插过尾巴、探测过一次）
+    2) usb_devices.json 里有这台设备的拓扑
+    3) dac_profiles.json 里这台设备的档案不全（新装 / 清过数据 / 刚升级到按设备分档的版本）
+    -> _settings 每次都试图"按能力补齐档案"，而补齐要用"设备名字"，
+       问名字又会绕回 _settings，于是自己咬自己。
+
+  修法（utils/usbdac.py，三处一起断环）
+    1) _settings() 加重入保护：_IN_SETTINGS 计数，嵌套调用直接返回原始全局设置，
+       不再碰 dac_profiles —— 这是兜底，将来新增的循环也会被这一层挡住。
+       原函数体挪进 _settings_inner(base)。
+    2) current_dac_name() 不再调 get_profile()，改成直接读 usb_devices.json 里的 product。
+       这正是原来那个环的起点。
+    3) pick_device() / get_profile() 只需要 usb_device / usb_vidpid 这两个全局键，
+       改成直接 load_settings()，根本不进 _settings()。
+
+  顺手清掉：usbdac.py 里 BIN_DIR/SINK/LAUNCH/PROBE/LIB_DIR/GUARD/_SINK_PAT 定义了两遍
+  （早前打补丁留下的重复块），删掉后一份。
+
+  验证
+    · 造状态：usb_vidpid=06cb:1594 + usb_devices.json 有拓扑 + 删掉 dac_profiles.json
+      -> current_dac_name / perfect_enabled / output.summary_line / get_profile /
+         choose_format 全部正常，档案自动补齐（21 个键），无 RecursionError
+    · 同一状态下真机 pty 跑 run.py 十秒：启动、扫描、"正在播放"都正常，异常行 0
+    · 常规冒烟无异常；pyflakes 干净
+    · 测试脚本：~/agent_work/t/t_recur.py（离线）、t_recur_pty.py（真机）
+
+  注意：这份修复在开发树里；已发布的 v1.3.1 那份（$HOME/audioplayer_v1.3.1）要重新打包才带上。
+
+[第三十次：Termux:API 的 "Connection refused" 是怎么来的（api_error.log）]
+
+  用户提供的 api_error.log 里两条都长这样：
+    Error in ResultReturner:
+    java.io.IOException: Connection refused
+      at android.net.LocalSocket.connect
+      at com.termux.api.util.ResultReturner.lambda$returnData$0(ResultReturner.java:250)
+      ... Called by:
+      at UsbAPI$UsbService.runListAction(UsbAPI.java:118)
+    时间戳 11:36:41Z / 11:41:29Z = 本地 19:36:41 / 19:41:29
+
+  结论：这不是独立故障，是第二十九条那个崩溃的"回声"。
+    Termux:API 的工作方式：termux-usb（客户端）先建一个 Unix socket 等结果，
+    API 应用执行完 usbList 后调 ResultReturner 往那个 socket 写。
+    客户端已经死了（RecursionError 崩溃 / 用户 Ctrl+C / 超时被 kill），
+    API 再去连就 Connection refused，于是它在自己那边记一条错误报告。
+
+  两条时间戳正好对上 errors.log：
+    19:36:41 —— session log 里 19:36:09 用户敲了 usb on，v1.3.1 正在疯狂递归，
+                进程随后崩掉，在飞的 termux-usb -l 没有了接收方
+    19:41:29 —— errors.log 里第二次崩溃（栈底 KeyboardInterrupt 停在 termux-usb 里），
+                就是这一次 Ctrl+C 把客户端打断的
+
+  顺带改进（utils/usbdac.py）
+    list_devices() 加了 2 秒 TTL 缓存（force=True 可绕过）：
+      · 原实现每次调用都跑一次 termux-usb -l，而 pick_device() / get_profile() /
+        profile 相关函数会反复调它 —— 递归那阵子等于一口气打了几十个请求，
+        也是 Connection refused 刷屏的帮凶
+      · 现在：用户手动触发的入口（usb on / usb test / usblist / usbinfo /
+        启动时确认授权 / 热插拔检查）一律 force=True 现查；
+        内部密集调用走缓存（实测 0.47s → 0.000s）
+
+  另外从这里看到的两条设备信息（用户的机器）：
+    · Redmi M2006C3LC（dandelion），Android 11，SUPPORTED_ABIS = armeabi-v7a, armeabi
+      -> 32 位设备，必须用 bin/armeabi-v7a/ 那份产物，arm64-v8a 跑不了
+    · Termux:API 0.53.0，APK_RELEASE = Github
+      -> Termux 本体和 Termux:API 必须来自同一个渠道（都用 GitHub 或都用 F-Droid），
+         混装会导致 termux-usb 拿不到结果；这种情况下也会出现类似的超时/拒绝，
+         但表现是"每次都失败"，不像本次这样只跟着崩溃出现两次
+
+
+[第三十一次：拔耳机/未插时音量模式不回退；44.1k 被强制重采样成 48k（自己把自己锁死）]
+用户报的三个现象：
+  1) 拔掉耳机之后、以及启动播放器时没插耳机，vol 还显示"硬件音量"，没自动退回软件音量
+  2) 播放时探测到耳机支持 48k，就把 44.1k 的源重采样成 48k；开 perfect 也一样；
+     但"开启日志收集"时又变正常了
+  3) 读图代码里 MP3 显示成 "MP2/3"，不知道是什么；以及 "usb rate auto" 第一次被
+     解析成疑似 forward 指令，第二次重敲又正常
+
+一、现象 2 的根因（这个是真 bug，跟日志收集无关）
+  链路：core/player.py → usbdac.choose_format() → device_caps() → pick_rate()
+    · 这台机器上【没有 usb_devices.json、也没有 dac_profiles.json】（没跑过
+      set-usb probe），所以 get_profile() 永远返回 DEFAULT_PROFILE：
+      bits=[16]、alts 只有一条 mps=192、has_volume=False、clock_id=-1
+    · device_caps() 在"没有采样率表"时的约定是 rates = known_rates() ∪ {48000}
+      而 known_rates（usb_known_rates）一开始是空的 → rates 只有 [48000]
+    · 于是 44100 不在表里，pick_rate() 取 <= 44100 的最大值 → 空 → 回落到 min(rates)
+      = 48000 → 提示"设备支持 48000 Hz，44100 Hz 已改为 48000 Hz 输出"并加 soxr 重采样
+    · 致命的第二半：起播成功后 core/player.py 调的是
+          usbdac.mark_rate_ok(rate)          # rate = 重采样之后的 48000
+      把"48000"记成了实测通过档位，而真正能跑的 44100 一次都没被试过 →
+      known_rates 永远只有 48000 → 下一首 44.1k 继续被重采样。死锁。
+    · perfect 只改位深那一支（32→24→16），采样率在它之前就定死了，所以开 perfect 没用
+
+  为什么"开日志收集就突然正常"：日志采集本身只多写了一堆 event()，
+  改的是时序，不是判断。时序一变，pick_device()/list_devices() 的 2 秒 TTL 缓存、
+  termux-usb 的授权往返、热插拔检测这些"有时序依赖"的环节可能命中另一条分支
+  （比如那一次恰好拿到了设备路径、或者某次起播成功把 44100 记进了 known_rates），
+  于是看起来像"开日志就好了"。现在把死锁拆掉，就不该再依赖时序和日志了。
+
+  修法（utils/usbdac.py + core/player.py）
+    a) choose_format(..., info=dict)
+       · 当 caps['source'] == 'descriptor'（设备压根没报告采样率表）且源采样率在
+         STD_RATES 里、也不是已知坏档位时：【先按源采样率直送，不做任何重采样】
+         提示："没探测到设备的采样率表，先按源 44100 Hz 直送、不重采样（起不来会自动回退）"
+       · info 里回填 {'guessed': True, 'changed': 是否真的重采样, 'src_rate': 源}
+    b) 新增"坏档位"记忆：known_bad_rates() / mark_rate_bad(hz)
+       写 usb_bad_rates；device_caps() 过滤掉坏档位；mark_rate_ok() 成功了顺手摘掉
+    c) core/player.py _start_usb：起播失败且刚才是 guessed 档位时，
+       mark_rate_bad(rate) → 自动用设备默认档位重试一次（每首最多一次，
+       靠 self._usb_rate_retry 防止死循环），重试仍失败才回退系统输出
+    d) 起播成功后 mark_rate_ok(rate) 现在记的就是真实送出的档位（不再被 48k 污染）
+       —— 一次 44.1k 成功之后，known_rates 里就有 44100，从此不再重采样
+
+  验证（~/agent_work/t/t1210.py、t1210_retry.py，未连真机，全部打桩）
+    · 44.1k 源 + DEFAULT_PROFILE → rate=44100 bits=16，guessed=True，不重采样
+    · 同样的源 + perfect 开 → 仍然 44100
+    · 把 44100 记成坏档位后 → 回落 48000（changed=True），提示照旧
+    · 模拟起播 "退出码 6（设备不接受该采样率）"：
+      第一次 44100 失败 → mark_rate_bad(44100) → 自动重试 48000 成功
+    · 已探测过、有 rates=[44100,48000,96000] 的档案 → 走能力表，行为不变
+
+二、现象 1 的根因（音量模式只认"偏好"，不认"现在能不能用"）
+  存下来的 volume_mode 是偏好；但硬件音量有三个前提：设备插着、拖独占在跑、
+  设备拓扑里有音量单元。以前：
+    · get_volume_mode() 只读偏好 → 拔了耳机、没开独占，vol 面板照样写"硬件音量"
+    · UsbPlayback 内部其实已经把 volume_mode 悄悄改成 sw（profile.has_volume=False），
+      于是"显示硬件、实际软件"，用户当然觉得没回退
+  修法
+    · utils/usbdac.py 新增 volume_mode_effective(live_usb=None, profile=None)
+      和 volume_mode_note(live_usb=None)：三条前提缺一条就返回 sw，并给出原因
+      （没开独占 / 没检测到 USB 设备 / 这设备没有音量单元）
+    · module/system.py：vol 面板、vol hw 提示、usb 状态页、status 页、summary_line()
+      全部改用"实际生效方式"；回落时明确写
+      "偏好仍是硬件音量，但现在用不上 —— 已经自动按软件音量调，插上小尾巴并 usb on 之后会自动回到硬件音量"
+    · UsbPlayback 回落时只提示一次（_VOLNOTE），并告诉用户想真硬件音量要先 set-usb probe
+    · 音量增益本来就走 usbsink 的软件音量（ffmpeg volume 滤镜），回落不需要改链路
+
+三、现象 3：两处小毛病
+  a) "MP2/3 (MPEG audio layer 2/3)" 是 .mp3 后缀的**容器**说明：
+     MPEG 音频按层分 Layer I/II/III，.mp3 这个扩展名底下既可能是 Layer 3（常见 MP3），
+     也可能是 Layer 2（MP2，广播/视频里常见）。原来那行英文容易被读成"MP2 和 MP3 两个文件"。
+     改成 'MP3（MPEG 音频，第 2/3 层）'（core/scanner.py _FORMAT_LABELS）
+  b) 命令解析：
+     · core/engine.py 的"分类命令"在顶层只认不带参数的写法，
+       所以 "usb rate auto" 会被拦成"「usb」属于【设置】分类，顶层不能直接敲"，
+       而 "set-usb rate auto" 或者进了 set 分类再敲就正常 —— 就是"第一次不行、第二次行"。
+       现在加了一步：带参数的分类命令（usb / vol / switch / loop …）在顶层直接执行；
+       不带参数仍然给分类提示，免得误触菜单。
+     · "进度跳转"分支原来是 name[0] in '+-<>' 就转发给 forward，
+       任何以符号开头的错字（->、>>、＋…）都会撞进 forward 并打印
+       "用法: +30 或 -10 或 forward 30"，看上去就像被解析成了快进。
+       现在只认纯数字：正则 ^[+-]?\d+(\.\d+)?$（+30 / -10 / 30 / +12.5）。
+
+  改后的顶层输入实测（~/agent_work/t/t1210b.py）
+    usb rate auto   → ✔ 预热采样率 = 跟随音源（不锁定、不预热）
+    usb rate 3      → 同上        usb rate 48000 → ✔ 已锁定并开启预热
+    usb（无参数）    → 仍然给分类提示
+    +30 / ＋30      → 走 forward   ->abc / >>x → 未知指令（不再假装是快进）
+
+四、要注意的一步（不是代码能替用户做的）
+  set-usb probe 一次，把设备的真实拓扑（clock_id / has_volume / alts / 采样率表）写进
+  usb_devices.json。现在这台机器上两个缓存文件都不存在：
+    · 采样率表：靠上面那套"按源直送 + 坏档位记忆"能自己学出来
+    · 音量单元：学不出来（不探测就按"没有"算），所以 vol 会一直按软件音量走
+  改完的代码 py_compile / import / dispatch 冒烟全部通过。
+
+
+[第三十二次：强锁采样率的真凶（设备档案里的 usb_rate_lock）+ 自然切歌误报"播放失败" + 行首多出来的标点]
+用户报的三件事，逐条对上了日志（/data/data/com.termux/files/usr/tmp/audioplayer_engine.log）：
+
+一、"还是强锁采样率"
+  日志：22:17:31 usb-start: file=About The Universe (2019 Remaster).mp3 rate=48000 bits=32
+  （这首是 44.1k / 16bit，profile 里 bits 有 16/24/32，所以 bits=32 是 perfect 的正常结果，
+    但 rate 被定成 48000 说明【根本没走自动判断】）
+  真凶：dac_profiles.json 里那台 06cb:1594 的 usb_rate_lock（22:30 之前是 48000，
+        后来被 usb rate 1 改成 44100）。choose_format 的顺序是"锁定优先"：
+            if lock: rate = lock
+        锁定命中时自动判断、源采样率、坏档位记忆全部不参与 —— 这就是"强锁"。
+  更坑的第二层（这次一起修）：设备没插着的时候 current_dac_key() 是空的，
+        _patch_settings 会把设备相关键只写进 progress.json（全局），
+        而 _settings() 又是"设备档案盖住全局"，于是插上小尾巴后档案里那份旧值
+        （48000/44100）照样生效 —— 用户明明敲了 usb rate auto，看起来却像没生效。
+  修法
+    · utils/usbdac.py _patch_settings：没有当前设备时，把设备级键同时写进
+      所有记住过的设备档案（并保留全局一份），这样"设备没插时改的设置"真的会生效
+    · 锁定导致的采样率变化，提示改成可操作的写法：
+      "采样率被锁定在 44100 Hz（源 48000 Hz，会重采样/轻微变速）
+       ——想跟随源文件就输入 usb rate auto"
+    · 已把当前这台设备的 usb_rate_lock 归零（auto）：档案里 usb_rate_lock=0，
+      usb_known_rates=[44100,48000]，也就是说以后 44.1k/48k 各按源文件送，不重采样
+
+二、自然切歌多出一条"⚠️ 播放失败"
+  日志证据（每首歌自然放完都这样）：
+      22:22:18 eof: usb=True rc=-11 usb_died=False finished=True
+      rc=-11 = ffmpeg 收尾时被 SIGSEGV 打断（解码早结束、声音也完整）
+      finished=True = usbsink 干净退出，也就是"确实放完了"
+  但 engine 的失败判定只看 rc：
+      if played < 1.0: ... elif rc not in (0, None): failed = True
+  → 于是每首自然切歌都先打一条"⚠️ 播放失败 (1/5)"再进下一首，看着像老 bug 回归。
+  修法（core/engine.py）：eof 分支先问 usbsink 的结论
+      usb_ok = player.usb.finished_ok()
+      · True  -> 不算失败（rc 再怪也忽略，并记一条 _dbg 备查）
+      · False -> 算失败（真的独占中途断开）
+      · None  -> 还是按 rc 判断（非独占/mpv 路径行为不变）
+  验证（~/agent_work/t/t_eof_judge.py，六种组合）：
+      独占自然放完 rc=-11 → 不算失败 ✔
+      独占中途断开 rc=-9  → 算失败 ✔
+      mpv 正常放完 / mpv 秒退 / 1.5s 短音 → 行为与以前一致 ✔
+
+三、输入里"多出来的一个点"
+  日志里确实记到了：22:13:57 input='.usb on'、22:19:38 input='.usb micro'
+  （两次都紧跟在"上一条命令还在跑"之后）。播放器这边没有任何地方打点，
+  来源是终端/输入法侧：键盘误触句号、或中文输入法把首字符带上标点。
+  以前这种行会直接变成"未知指令"。修法（core/engine.py）：
+    · 新增 _strip_stray_lead()：行首最多剥两个孤立标点（. 。 · 、 , ， : ： ; ； ' " `），
+      且要求后面紧跟字母/数字/汉字才剥（不会动 +30 这类进度跳转）
+    · 剥之前先 _dbg('input 行首多了标点，已忽略：...')，以后还能从日志追
+    · 实测：'.usb rate' / '。usb rate' / '.usb micro' 全部正常执行；
+      '...usb micro' 仍报未知指令（防止把正常写错也吞掉）
+
+  另外说明：这一轮我没读到新截图 —— /sdcard 下最新的图是 21:45 那张（deepseek 网页），
+  播放器界面那张没保存下来。以上结论是从 engine 日志 + dac_profiles.json + 现场设置
+  反推出来的，三条都有日志/文件为证。以后要我看图，截图保存到
+  /sdcard/DCIM/Screenshots/ 就行（本机装了 tesseract + chi_sim，可以离线 OCR）。
+
+
+[第三十三次：Termux:API 卡死 → termux-usb -l 一次等 15 秒，输入卡到没反应 + 独占被误判失败]
+这张图读出来的现场（OCR + 日志对照）：
+  · 采样率那套已经正常了：48k 源"不需要重采样（48 kHz 直通）"、44.1k 源"不需要重采样（44.1 kHz 直通）"，
+    切歌时"[USB] 采样率 44100 -> 48000 Hz，静默 500 ms 让设备重新锁定" —— 说明第三十一/三十二条生效
+  · 但第 10 首之后突然出现："独占已开启，但当前没有 USB 音频设备 — 本次走系统输出"
+    → "没有检测到 USB 设备" → "独占连续失败 3 次，本次运行不再尝试独占，全部走系统输出"
+    → 之后所有歌都退回 Android 音频栈（截图里能看到"交给 Android 音频栈（系统默认 mpv 自动选 AO）"）
+
+真凶（实测复现）：
+  termux-usb -l 现在【根本不返回】。在 Termux 里直接跑：
+      termux-usb -l      → 6 秒超时不回
+      termux-battery-status / termux-toast 也全都不回  → 是 Termux:API 那个应用的服务死了，
+  不是 usb 一个命令的问题。而代码里 list_devices() 给这个调用配的超时是 15 秒：
+      subprocess.run(['termux-usb', '-l'], ..., timeout=15)
+  于是
+    1) 播放中每 ~5 秒一次的热插拔检查 == 每 5 秒把主循环钉住 15 秒 → 敲命令完全没反应
+       （这就是"这些操作响应很缓慢"）
+    2) 超时后 except 把 data 设成 [] 并缓存 → 上层当成"没有 USB 设备"
+       → note_usb_failure 累加 → 2 次就把整轮独占关掉（截图里的"连续失败 3 次"）
+    3) 每次超时都会残留一个 termux-api 客户端进程，实测积了 98 个
+
+修法（都不影响"API 正常时"的行为）
+  utils/usbdac.py
+    · DEVS_TIMEOUT = 3.0：list_devices 超时从 15 秒降到 3 秒，调用方可再指定
+    · 查询失败时【不清空缓存、也不假装"没设备"】：保留上次结果，另外记 ok/timeouts/err，
+      新增 devs_query_ok() / devs_query_failed() / devs_query_error() / devs_query_timeouts()
+    · 超时后顺手 pkill 掉卡死的 termux-usb 客户端（_sweep_stuck_termux_api）
+    · pick_device()：区分两种情况
+        · 查询成功且确实没设备 → None（真的没插）
+        · 查询本身失败（API 卡住） → 退回"记住的那条 /dev/bus/usb/... 路径"去试
+    · 新增 cached_profile()：只读本地拓扑缓存，绝不跑 termux-usb
+      volume_mode_effective / volume_mode_note 改用它 —— 以前 vol / status 里
+      volume_mode_note 会经 get_profile → pick_device → termux-usb，一卡就是 3 秒
+  core/player.py
+    · 连续 2 次查询失败 → _start_usb 直接抛"termux-usb 没响应"，并只提示一次
+      "点开一次 Termux:API 应用（或强停后重开），再 usb on"
+    · start() 把 _start_usb 的异常拦住，落到系统输出（不会冒到引擎被当成"这首播放失败"）
+    · 起播失败但 devs_query_failed() 时不再计入 note_usb_failure（以前正是它把整轮独占关掉的）
+    · 连续独占切歌不再等满 release_wait(800ms)，只等 150ms（上一首也是我们自己独占放的，
+      没有别的进程需要"放开"设备），首次起播 / 从系统输出切过来仍然等满
+  core/engine.py
+    · 热插拔检查：timeout=2.5，连续失败就退避（≈60 秒才再试一次），不再每 5 秒钉住主循环
+    · 分类命令在顶层直接执行（usb / vol / status / usb micro …），不用再先 set 进分类
+  module/system.py
+    · usb 状态页的设备一栏不再调 pick_device()，直接用记住的路径；
+      查询失败时显示"未检测到（termux-usb -l 没响应：超时）"
+    · 音量一栏把 live_usb 传进去，和 vol 页说法保持一致
+      （没在跑独占就写"软件音量（当前没有在跑 USB 独占，已自动回落）"）
+
+实测（就在这台机器、API 还卡着的状态下量的）
+  list_devices(force=True)        3.05s（原来 15s）   query_ok=False  err='termux-usb -l 超时'
+  pick_device()                   -> /dev/bus/usb/001/002（退回记住的路径）
+  volume_mode_note()              0.017s（原来 3.05s）
+  vol / status / usb / usb rate   0.00~0.01s（原来 15s+）
+  Player.start()（API 卡死时）     0.01s 直接走系统输出，不再 spawn 卡死的 usbsink
+  残留 termux-api 客户端           98 → 0
+
+还需要用户做一步（代码替代不了）：
+  点开一次 Termux:API 应用（或设置里强停再打开），确认 termux-battery-status 能秒回，
+  再 usb on。API 正常时 termux-usb -l 是几十毫秒，不会有任何等待感。

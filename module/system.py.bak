@@ -1,0 +1,129 @@
+from core.registry import command
+
+@command('quit', 'quit / q / exit : 退出播放器', aliases=('q', 'exit'))
+def cmd_quit(ctx, args):
+    return 'quit'
+
+# ================= 新增：重新扫描媒体库 =================
+import os
+
+_SCAN_FLAG_RECURSIVE = ('-r', '--recursive', '递归')
+_SCAN_FLAG_FLAT = ('-n', '--no-recursive', '--flat', '非递归')
+_SCAN_FLAG_INCR = ('-i', '--incr', '--incremental', '增量')
+_SCAN_FLAG_FULL = ('-a', '--full', '全量')
+
+
+def _parse_scan_args(args):
+    """解析扫描参数：路径 + 递归开关 + 增量开关。"""
+    paths = []
+    recursive = None      # None = 由调用方决定（给路径默认不递归）
+    incremental = False
+    for raw in args or []:
+        low = raw.lower()
+        if low in _SCAN_FLAG_RECURSIVE:
+            recursive = True
+        elif low in _SCAN_FLAG_FLAT:
+            recursive = False
+        elif low in _SCAN_FLAG_INCR:
+            incremental = True
+        elif low in _SCAN_FLAG_FULL:
+            incremental = False
+        else:
+            paths.append(os.path.abspath(os.path.expanduser(raw)))
+    return paths, recursive, incremental
+
+
+@command('rescan',
+         'rescan (rs)     : 完整重扫媒体库，重建缓存\n'
+         '                  rescan [路径...] [-r]   只重扫指定路径 (-r 递归子目录)\n'
+         '                  rescan -i [路径...] [-r] 改为增量扫描',
+         aliases=('rs',), group='sys')
+def cmd_rescan(ctx, args):
+    paths, recursive, incremental = _parse_scan_args(args)
+    action = 'refresh' if incremental else 'rescan'
+    return (action, {'paths': paths, 'recursive': recursive,
+                     'incremental': incremental})
+
+
+# ================= 新增：增量扫描（不重置缓存） =================
+@command('refresh',
+         'refresh (rf)    : 增量扫描，只增删差异，不动缓存、不打断播放\n'
+         '                  refresh [路径...] [-r]  指定路径 (-r 递归子目录)',
+         aliases=('rf', 'incr', '增量扫描'), group='sys')
+def cmd_refresh(ctx, args):
+    paths, recursive, _ = _parse_scan_args(args)
+    return ('refresh', {'paths': paths, 'recursive': recursive,
+                        'incremental': True})
+
+# ================= 新增：USB 音频检测 / 独占输出（可选） =================
+import sys
+
+
+@command('usb', 'usb [on|off]    : 检测 USB 音频设备 / 切换 ALSA 独占输出', group='set')
+def cmd_usb(ctx, args):
+    from utils import usbaudio
+
+    sub = args[0].lower() if args else ''
+
+    if sub in ('on', 'off'):
+        if sub == 'off':
+            usbaudio.save_config({'enabled': False})
+            print("✔ 已关闭 USB 独占输出，恢复系统默认输出。")
+            return None
+
+        usb_cards, err, _ = usbaudio.list_usb_cards()
+        if err:
+            print("⚠️ " + err)
+            print("   USB 独占输出需要 root 权限读取声卡信息。")
+            return None
+        if not usb_cards:
+            print("⚠️ 没有检测到 USB 声卡，无法开启独占输出。")
+            return None
+        if not usbaudio.is_root():
+            print("⚠️ 当前不是 root，ALSA 独占输出无法启用。")
+            print("   可在 root shell (su -c) 中运行播放器后重试。")
+            return None
+
+        dev = usbaudio.device_hint(usb_cards[0])
+        usbaudio.save_config({'enabled': True, 'device': dev})
+        print(f"✔ 已开启 USB 独占输出: alsa/{dev}")
+        print("  下次播放生效；如果播放失败可用 usb off 关闭。")
+        return None
+
+    # 纯检测
+    print()
+    print("=" * 55)
+    print("🎧 USB 音频 / 独占输出检测")
+    print("=" * 55)
+    print(f"  平台 : {sys.platform}")
+    print(f"  Root : {'是' if usbaudio.is_root() else '否'}")
+
+    usb_cards, err, all_cards = usbaudio.list_usb_cards()
+    if err:
+        print(f"  声卡 : {err}")
+    elif not all_cards:
+        print("  声卡 : 未发现任何声卡")
+    else:
+        for c in all_cards:
+            tag = "  [USB]" if c['usb'] else ""
+            print(f"  声卡{c['index']}: {c['name']}{tag}")
+            if c['driver']:
+                print(f"         驱动: {c['driver']}")
+            if c['rates']:
+                print(f"         支持采样率: {', '.join(c['rates'])}")
+
+    cfg = usbaudio.load_config()
+    if cfg.get('enabled') and cfg.get('device'):
+        print(f"  独占输出: 已开启 (alsa/{cfg['device']})")
+    else:
+        print("  独占输出: 未开启")
+
+    if usb_cards and not usbaudio.is_root():
+        print("  提示 : 检测到 USB 声卡，但需要 root 才能启用 ALSA 直通")
+    elif usb_cards:
+        print("  提示 : 输入 usb on 可尝试 ALSA 独占输出")
+    else:
+        print("  提示 : USB 独占输出仅在 root + USB 声卡环境下可用（可选功能）")
+    print("=" * 55)
+    print()
+    return None

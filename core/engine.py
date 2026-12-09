@@ -1,8 +1,10 @@
 import os
+import re
 import sys
 import queue
 import threading
 import time
+import random
 
 # ---- Windows 控制台 ANSI 颜色支持 ----
 def enable_windows_ansi():
@@ -32,13 +34,13 @@ except ImportError:
 
 from strings import get_str
 from utils.formatter import format_time
-from utils.storage import (save_progress, load_progress, clear_progress,
-                           save_scan_cache, load_scan_cache, clear_scan_cache)
+from utils.storage import (save_progress, load_progress, clear_progress, save_resume, load_resume,
+                           save_scan_cache, load_scan_cache)
 from .registry import (COMMANDS, COMMAND_GROUP, NAMESPACES, PRIMARY_COMMANDS,
-                       resolve_namespace, namespace_name, group_commands)
+                       resolve_namespace, namespace_name)
 from .player import Player
 from .scanner import (get_audio_metadata, print_pipeline_info, scan_audio_files,
-                      get_audio_files)
+                      get_audio_files, get_media_files, verify_media)
 from .config import check_environment, print_environment_error
 
 INPUT_PROMPT = get_str("prompt")
@@ -67,21 +69,183 @@ class PlaybackContext:
 
 _cmd_queue = queue.Queue()
 _input_thread = None
+_prompt_thread = None
+
+# ==================== 提示符管理 ====================
+# 目标：提示符永远和用户输入在同一行，输出打印时不会把提示符"顶"到上一行孤零零地挂着。
+_PROMPT_STATE = {
+    'visible': False,      # 提示符是否正显示着
+    'waiting': False,      # 输入线程是不是在等用户敲键盘
+    'busy': False,         # 正在执行命令 / 正在往外打输出
+    'last_write': 0.0,
+    'col': 0,              # 当前光标所在列（用来判断提示符是不是独占一行）
+    'pcol': 0,             # 提示符本体是从第几列开始画的
+}
+
+# 提示符和普通输出共用一个锁：保证"擦提示符-写输出"这一对动作不会被别的线程插进来，
+# 否则在慢终端上（Termux 滚屏慢）会出现 "song_00.mp3♬ > " 这种提示符粘在列表行尾的情况。
+_OUT_LOCK = threading.RLock()
+
+_ANSI_RE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
+
+
+def _advance_col(col, data):
+    """根据写出的内容推算光标列（只关心是不是 0 列，宽度不必精确）。"""
+    try:
+        d = _ANSI_RE.sub('', data)
+    except Exception:
+        return col
+    if '\n' not in d:
+        if '\r' in d:
+            return len(d.split('\r')[-1])
+        return col + len(d)
+    last = d.split('\n')[-1]
+    if '\r' in last:
+        last = last.split('\r')[-1]
+    return len(last)
+
+
+def _raw_write(data):
+    """不经过提示符包装的原始写（内部用，调用方需已持锁）。"""
+    out = sys.stdout
+    inner = getattr(out, '_stream', out)
+    inner.write(data)
+    _PROMPT_STATE['col'] = _advance_col(_PROMPT_STATE.get('col', 0), data)
+    try:
+        inner.flush()
+    except Exception:
+        pass
+
+
+def _show_prompt():
+    """在当前行打印提示符（用户即将输入）。"""
+    with _OUT_LOCK:
+        # 抢锁后再确认一次：命令可能刚好开始跑、用户可能刚好按了回车
+        if _PROMPT_STATE['busy'] or _PROMPT_STATE['visible']:
+            return
+        try:
+            _PROMPT_STATE['pcol'] = _PROMPT_STATE.get('col', 0)
+            _raw_write(_current_prompt)
+            _PROMPT_STATE['visible'] = True
+        except Exception:
+            pass
+
+
+def _erase_prompt():
+    """擦掉还没输入任何内容的那一行提示符。"""
+    with _OUT_LOCK:
+        if not _PROMPT_STATE['visible']:
+            return
+        try:
+            if _PROMPT_STATE.get('pcol', 0) == 0:
+                _raw_write('\r\033[K')     # 提示符独占一行：整行清掉
+            else:
+                _raw_write('\033[K')        # 粘在别人行尾：只清到行末，不动前面已打的内容
+        except Exception:
+            pass
+        _PROMPT_STATE['visible'] = False
+
+
+class _PromptAwareStdout(object):
+    """任何输出写进来之前，先把悬空的提示符擦掉，保证排版干净。"""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, data):
+        with _OUT_LOCK:
+            if _PROMPT_STATE['visible'] and data and not data.startswith('\r'):
+                _erase_prompt()
+            _PROMPT_STATE['last_write'] = time.time()
+            n = self._stream.write(data)
+            _PROMPT_STATE['col'] = _advance_col(_PROMPT_STATE.get('col', 0), data)
+            return n
+
+    def flush(self):
+        with _OUT_LOCK:
+            try:
+                return self._stream.flush()
+            except Exception:
+                return None
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def install_prompt_stdout():
+    if not isinstance(sys.stdout, _PromptAwareStdout):
+        sys.stdout = _PromptAwareStdout(sys.stdout)
+
+
+def _prompt_guard(interval=0.08, idle=0.10):
+    """输出打完之后，把提示符重新补回同一行。
+    没有它的话，一旦有输出盖掉提示符，用户要等到下一次输入才会再看到它。"""
+    while True:
+        try:
+            time.sleep(interval)
+            st = _PROMPT_STATE
+            if st['waiting'] and not st['visible'] and not st['busy']:
+                if time.time() - st['last_write'] >= idle:
+                    _show_prompt()
+        except Exception:
+            pass
+
+
+def start_prompt_guard():
+    global _prompt_thread
+    if _prompt_thread is None or not _prompt_thread.is_alive():
+        _prompt_thread = threading.Thread(target=_prompt_guard,
+                                          name="prompt-guard", daemon=True)
+        _prompt_thread.start()
+
 
 def _input_worker():
     while True:
+        _PROMPT_STATE['waiting'] = True
+        # 命令还在执行 / 还在滚长列表时先别画提示符，
+        # 否则会和输出抢同一行（长列表里会看到 "xxx.mp3♬ > " 这种粘连）
+        time.sleep(0.03)          # 给主循环一点时间把 busy 立起来
+        _guard_busy = 0
+        while _PROMPT_STATE['busy'] and _guard_busy < 3000:
+            time.sleep(0.02)
+            _guard_busy += 1
+        if not _PROMPT_STATE['visible']:
+            _show_prompt()
         try:
-            line = input(_current_prompt)
+            line = sys.stdin.readline()
         except (EOFError, KeyboardInterrupt):
+            _PROMPT_STATE['visible'] = False
             _cmd_queue.put(None)
             return
         except Exception:
+            _PROMPT_STATE['visible'] = False
             _cmd_queue.put(None)
             return
+        if line == '':
+            _PROMPT_STATE['visible'] = False
+            _cmd_queue.put(None)
+            return
+        # 用户已经敲了这一行，提示符不再是"悬空"状态
+        with _OUT_LOCK:
+            _PROMPT_STATE['waiting'] = False
+            _PROMPT_STATE['visible'] = False
+            _PROMPT_STATE['last_write'] = time.time()
+        line = line.rstrip('\r\n')
+        try:
+            _dbg('input=%r' % line)
+        except Exception:
+            pass
         _cmd_queue.put(line)
+        # 等这条命令被主循环取走再重新出提示符，避免"命令还没处理就又冒一个提示符"
+        for _ in range(300):
+            if _cmd_queue.empty():
+                break
+            time.sleep(0.01)
 
 def start_input_worker():
     global _input_thread
+    install_prompt_stdout()
+    start_prompt_guard()
     if _input_thread is None or not _input_thread.is_alive():
         _input_thread = threading.Thread(target=_input_worker, name="stdin-reader", daemon=True)
         _input_thread.start()
@@ -128,6 +292,29 @@ def normalize_input(raw):
         idx = line.index('＋')
         line = line[:idx] + '+' + line[idx + 1:]
     return line
+
+
+# 行首莫名其妙多出来的标点（"." / "。" / "·" …）。
+# 这些不是播放器打的：engine 日志里出现过 input='.usb on'、input='.usb micro'，
+# 用户确实没敲这个点 —— 是终端/输入法在"上一行命令还在跑"的时候塞进来的
+# （Termux 里最常见：键盘上误触句号，或中文输入法把首字符带上标点）。
+# 与其让整条命令变成"未知指令"，不如把这种孤立的前导标点剥掉再解析。
+_STRAY_LEAD = '.。·、,，:：;；\'"`'
+
+def _strip_stray_lead(line):
+    n = 0
+    while line and line[0] in _STRAY_LEAD and len(line) > 1 and n < 2:
+        line = line[1:]
+        n += 1
+    return line
+
+
+def _is_word_start(ch):
+    return ch.isalnum() or ('\u4e00' <= ch <= '\u9fff')
+
+
+import re
+_SEEK_RE = re.compile(r'^[+-]?\d+(?:\.\d+)?$')   # +30 / -10 / 30 / +12.5
 
 
 def _suggest(name, candidates):
@@ -191,13 +378,92 @@ def _run_group_command(ctx, ns, name, args):
     return False, None
 
 
-def dispatch(raw_line, ctx):
+def unclosed_quote(line):
+    """检查这一行有没有没闭合的引号，返回引号字符；没问题返回 None。
+
+    只做提示，不改任何内容（名字仍按用户输入处理）。
+    """
+    quote = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == '\\' and i + 1 < n:
+            i += 2
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+        i += 1
+    return quote
+
+
+def split_args(line):
+    """按 shell 习惯切参数：支持引号和反斜杠转义。
+
+    - "双引号" / '单引号' 里的空格算内容
+    - \空格、\"、\\ 有转义作用（反斜杠后面跟别的字符时按字面保留，
+      这样 Windows 路径 C:/music 之类不会被吃掉）
+    """
+    out = []
+    cur = []
+    quote = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == '\\' and i + 1 < n:
+            nxt = line[i + 1]
+            if nxt in (' ', '\t', '"', "'", '\\'):
+                cur.append(nxt)
+                i += 2
+                continue
+            cur.append(ch)
+            i += 1
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch.isspace():
+            if cur:
+                out.append(''.join(cur))
+                cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if cur:
+        out.append(''.join(cur))
+    return out
+
+
+def _dispatch_impl(raw_line, ctx):
     line = normalize_input(raw_line).strip()
+    # 行首多出来的孤立标点（".usb on" 这种）先剥掉，再当正常命令解析
+    if len(line) > 1 and line[0] in _STRAY_LEAD and _is_word_start(line[1]):
+        fixed = _strip_stray_lead(line)
+        if fixed != line:
+            _dbg('input 行首多了标点，已忽略：%r -> %r' % (line, fixed))
+            line = fixed
     if not line:
         entry = COMMANDS.get('')
         return entry[1](ctx, []) if entry else None
 
-    parts = line.split()
+    _q = unclosed_quote(line)
+    if _q:
+        print('  ⚠️ 引号 %s 没有闭合，后面的内容会被一起当成名字的一部分' % _q)
+        print('     （没有自动修改你的输入；需要字面引号请用 \\%s 转义）' % _q)
+    parts = split_args(line)
     name = parts[0].lower()
     args = parts[1:]
 
@@ -237,6 +503,14 @@ def dispatch(raw_line, ctx):
         if handled:
             return action
 
+    # ---- 4.5 分类命令直接执行（顶层也能用）----
+    # 以前不带参数会被拦成"「usb」属于【设置】分类，顶层不能直接敲"，
+    # 用户得多敲一次 set-usb 或者先进 set 分类，响应感和可用性都很差。
+    # 现在：分类命令在顶层照样执行（带不带参数都行），分类提示只在 help 里出现。
+    entry = COMMANDS.get(name)
+    if entry and COMMAND_GROUP.get(name) in NAMESPACES:
+        return entry[1](ctx, args)
+
     # ---- 5. 表层命令始终可用 ----
     entry = COMMANDS.get(name)
     if entry and COMMAND_GROUP.get(name) == 'basic':
@@ -264,7 +538,10 @@ def dispatch(raw_line, ctx):
         return entry[1](ctx, args)
 
     # ---- 8. 进度跳转 +30 / -10 ----
-    if name and name[0] in '+-<>' and not name.startswith('-n'):
+    # 只认"纯数字上下跳"：以前是 name[0] in '+-<>' 就转发给 forward，
+    # 任何以符号开头的错字（＋、->、>>…）都会撞进 forward，打印出
+    # "用法: +30 或 -10 或 forward 30"，看上去就像被解析成了快进指令。
+    if name and not name.startswith('-n') and _SEEK_RE.match(name):
         from module.playback import cmd_forward
         return cmd_forward(ctx, [name])
 
@@ -279,10 +556,87 @@ def dispatch(raw_line, ctx):
     return None
 
 
+
+def _dbg(msg):
+    """轻量调试日志：写 engine 日志，同时喂给诊断时间线（report 会打包走）。"""
+    try:
+        from utils import diag
+        diag.event('engine', msg)
+    except Exception:
+        pass
+    try:
+        import time as _t, os as _o
+        d = _o.environ.get('TMPDIR') or '/data/data/com.termux/files/usr/tmp'
+        with open(_o.path.join(d, 'audioplayer_engine.log'), 'a', encoding='utf-8') as f:
+            f.write('%s %s\n' % (_t.strftime('%H:%M:%S'), msg))
+    except Exception:
+        pass
+
+_HOTPLUG = {'tried': False}
+
+
+def dispatch(raw_line, ctx):
+    """执行一条命令。
+
+    包一层 busy 状态：命令执行期间（尤其是 ls -all 这种长列表滚屏）
+    提示符守卫不能往屏幕中间补提示符，否则会粘在列表行里。
+    """
+    _PROMPT_STATE['busy'] = True
+    try:
+        return _dispatch_impl(raw_line, ctx)
+    finally:
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        _PROMPT_STATE['busy'] = False
+        _PROMPT_STATE['last_write'] = time.time()
+
+
 def wait_for_action(ctx, poll_interval=0.2):
     player = ctx.player
+    _tick = 0
+    _hotplug_skip = {'n': 0}
     while True:
+        # 每 ~5 秒看一次有没有新插上的小尾巴
+        # 注意：termux-usb -l 正常只要几十毫秒，但 Termux:API 卡住时会一直不回。
+        # 以前给它 15 秒超时 → 播放中每 5 秒就把主循环钉住一次，输入完全没反应。
+        # 现在：2.5 秒封顶；连续失败就退避（12 拍 ≈ 60 秒才再试一次）。
+        _tick += 1
+        if _tick % 25 == 0 and not _HOTPLUG['tried']:
+            if _hotplug_skip['n'] > 0:
+                _hotplug_skip['n'] -= 1
+            else:
+                try:
+                    from utils import usbdac as _u
+                    if _u.load_config().get('enabled'):
+                        _devs = _u.list_devices(force=True, timeout=2.5)
+                        if _u.devs_query_failed():
+                            _hotplug_skip['n'] = 11      # 退避：下一轮大约 60 秒后
+                            _dbg('hotplug: termux-usb -l 无响应（%s），暂停热插拔检查'
+                                 % _u.devs_query_error())
+                        elif not _devs:
+                            _HOTPLUG['tried'] = False    # 拔掉之后允许下次再自动切
+                        _is_usb = bool(getattr(player, 'usb', None) is not None
+                                       and player.usb.alive())
+                        if _devs and not _is_usb and player.is_playing():
+                            _HOTPLUG['tried'] = True
+                            _dbg('hotplug: 检测到 USB 音频设备插入，准备切到独占')
+                            return ('hotplug',)
+                except Exception:
+                    pass
         if not player.is_playing():
+            try:
+                _fin = None
+                try:
+                    _fin = player.usb.finished_ok() if getattr(player, 'usb', None) else None
+                except Exception:
+                    pass
+                _dbg('eof: usb=%s rc=%s usb_died=%s finished=%s' % (
+                    getattr(player, 'usb', None) is not None,
+                    player.returncode(), getattr(player, '_usb_died', None), _fin))
+            except Exception:
+                pass
             return 'eof'
         try:
             line = _cmd_queue.get(timeout=poll_interval)
@@ -295,14 +649,6 @@ def wait_for_action(ctx, poll_interval=0.2):
             return action
 
 # ==================== 核心播放引擎 ====================
-
-import os
-import sys
-import queue
-import threading
-import time
-import random
-
 
 def _wait_after_fuse(ctx):
     """熔断后暂停自动推进，等待用户明确指令。"""
@@ -462,7 +808,6 @@ def _incremental_rescan(ctx, files, folder_paths, player, paths=None, recursive=
         print(get_str("rescan_empty"))
         return None
 
-    disk_all = set(new_files)
     default_pl = getattr(ctx, 'playlist_name', '默认') or '默认'
     if default_pl == '默认':
         files[:] = new_files
@@ -479,7 +824,7 @@ def _incremental_rescan(ctx, files, folder_paths, player, paths=None, recursive=
     known_default = set(defaults)
     defaults.extend(f for f in added if f not in known_default)
     ctx.default_files = sorted(defaults)
-    save_scan_cache(new_files)
+    save_scan_cache(new_files, folder_paths)
 
     if added or removed:
         print(get_str("incr_rescan_done", added=len(added),
@@ -490,6 +835,178 @@ def _incremental_rescan(ctx, files, folder_paths, player, paths=None, recursive=
     if old_file in files:
         return (files.index(old_file), old_pos)
     return (0, 0.0)
+
+
+def _prune_media(ctx, files, folder_paths, player, video=False,
+                 paths=None, recursive=None):
+    """减量扫描（sys prune）：只减不增。
+
+    依据是**默认列表里已有的条目**，逐个校验"还在不在、还能不能读"：
+      文件不存在 / 0 字节 / 解不出时长  → 从默认列表、当前列表、扫描缓存里删掉
+    不新增任何音频（这是它和 rescan / refresh 的根本区别）。
+
+    video=True 时：
+      · 默认列表里已有的视频条目同样校验
+      · 扫描根目录下新出现的视频会被收进默认列表（音频仍然只减不增）
+
+    返回 (index, 当前播放位置)；没变化返回 None。
+    """
+    from utils import playlists as _pl
+
+    # 全局开了"视频扫描"就等同于这次也带 -v；-v 只是单次强制
+    try:
+        from utils.storage import video_scan_enabled
+        video = bool(video or video_scan_enabled())
+    except Exception:
+        pass
+
+    base = list(getattr(ctx, 'default_files', None) or files)
+    if not base:
+        print(get_str("prune_empty"))
+        return None
+
+    print(get_str("prune_start", total=len(base),
+                  video='（含视频）' if video else '（只查音频）'))
+
+    # 单首校验 ~160ms（都是 /sdcard 上的小文件读取），几百首串行会让人以为卡死：
+    # 用线程池并发读（纯 I/O），再把进度打在同一行。
+    bad = []
+    total_check = len(base)
+    workers = max(2, min(8, (os.cpu_count() or 4)))
+
+    def _check(path):
+        try:
+            return path, verify_media(path)
+        except Exception as exc:            # 单个文件出错不能拖垮整轮
+            return path, (False, '校验异常: %s' % exc)
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures = [pool.submit(_check, p) for p in base]
+        done = 0
+        for fut in as_completed(futures):
+            path, (ok, why) = fut.result()
+            done += 1
+            if not ok:
+                bad.append((path, why))
+            if done % 10 == 0 or done == total_check:
+                try:
+                    sys.stdout.write('\r\033[K  检查中: [%d/%d] %s'
+                                     % (done, total_check, os.path.basename(path)[:38]))
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+        pool.shutdown(wait=True)
+    except Exception:
+        # 线程池不可用就退回串行，别因为优化把功能弄没了
+        bad = []
+        for i, path in enumerate(base, 1):
+            ok, why = verify_media(path)
+            if not ok:
+                bad.append((path, why))
+    try:
+        sys.stdout.write('\r\033[K')
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+    if not bad:
+        extra = ''
+        if video:
+            added_v = _prune_add_videos(ctx, folder_paths, paths, recursive)
+            if added_v:
+                extra = get_str("prune_video_added", count=added_v)
+                print(extra)
+                save_scan_cache(list(ctx.default_files), folder_paths)
+                return (files.index(ctx.file_path) if ctx.file_path in files else 0,
+                        player.current_position() if player else 0.0)
+        print(get_str("prune_none", total=len(base)))
+        return None
+
+    badset = {p for p, _ in bad}
+    keep = [p for p in base if p not in badset]
+
+    # 当前播放列表（可能是自定义歌单）
+    removed_now = [f for f in files if f in badset]
+    files[:] = [f for f in files if f not in badset]
+    ctx.files = files
+    ctx.total = len(files)
+    ctx.default_files = keep
+
+    # 自定义歌单里指向坏文件的条目也清掉（否则点了就报错）
+    pl_hit = 0
+    try:
+        data = _pl.load_all()
+        dirty = False
+        for name, item in data.items():
+            tracks = item.get('tracks') or []
+            keep_tracks = [t for t in tracks if t not in badset]
+            if len(keep_tracks) != len(tracks):
+                item['tracks'] = keep_tracks
+                pl_hit += len(tracks) - len(keep_tracks)
+                dirty = True
+        if dirty:
+            _pl.save_all(data)
+    except Exception:
+        pass
+
+    save_scan_cache(keep, folder_paths)
+
+    print(get_str("prune_done", removed=len(bad), total=len(keep),
+                  now=len(removed_now), pl=pl_hit))
+    for path, why in bad[:10]:
+        print('   - %s  (%s)' % (os.path.basename(path)[:46], why))
+    if len(bad) > 10:
+        print(get_str("prune_more", count=len(bad) - 10))
+
+    if video:
+        added_v = _prune_add_videos(ctx, folder_paths, paths, recursive)
+        if added_v:
+            print(get_str("prune_video_added", count=added_v))
+            save_scan_cache(list(ctx.default_files), folder_paths)
+            files[:] = [f for f in files]   # 自定义歌单不塞视频，保持原样
+
+    # 当前这首要是被删了：文件可能还开着，先不打断，提示一句
+    cur = ctx.file_path
+    if cur in badset:
+        print(get_str("prune_current_gone",
+                      file=os.path.basename(cur)[:40]))
+    idx = files.index(cur) if cur in files else 0
+    try:
+        pos = player.current_position() if player else 0.0
+    except Exception:
+        pos = 0.0
+    return (idx, pos)
+
+
+def _prune_add_videos(ctx, folder_paths, paths, recursive):
+    """video=True 时，把扫描根目录下新出现的视频收进默认列表（音频不动）。"""
+    targets, _custom = _targets_from_opts(folder_paths, paths, recursive)
+    if not targets:
+        return 0
+    known = set(getattr(ctx, 'default_files', None) or [])
+    fresh = []
+    for root, rec in targets:
+        if not os.path.isdir(root):
+            continue
+        for f in get_media_files(root, recursive=rec, video=True):
+            if f in known:
+                continue
+            from .scanner import _is_video
+            if not _is_video(f):
+                continue                    # 只收视频，音频仍然只减不增
+            ok, _why = verify_media(f)
+            if ok:
+                fresh.append(f)
+    if not fresh:
+        return 0
+    merged = sorted(set(known) | set(fresh))
+    ctx.default_files = merged
+    if (getattr(ctx, 'playlist_name', '默认') or '默认') == '默认':
+        ctx.files[:] = merged
+        ctx.total = len(merged)
+    return len(fresh)
 
 
 def _random_index(total):
@@ -522,6 +1039,7 @@ def _await_playback_action(ctx, player, file_path, duration):
 def run_playback(files, env, start_index=0, start_offset=0.0, folder_paths=None):
     total = len(files)
     ctx = PlaybackContext()
+    ctx.scan_roots = list(folder_paths or [])     # cache 命令要看这个
     ctx.total = total
     ctx.files = files
     ctx.default_files = list(files)      # 默认歌单
@@ -578,7 +1096,12 @@ def run_playback(files, env, start_index=0, start_offset=0.0, folder_paths=None)
                 ctx.paused = False
                 duration = meta.get('duration', 0.0)
 
-                play_offset = start_offset if (index == start_index and is_first_play) else 0.0
+                play_offset = getattr(ctx, 'hot_offset', 0.0) or (
+                    start_offset if (index == start_index and is_first_play) else 0.0)
+                try:
+                    ctx.hot_offset = 0.0
+                except Exception:
+                    pass
                 is_first_play = False
                 if duration > 0 and play_offset >= duration - 3.0:
                     play_offset = 0.0
@@ -614,13 +1137,46 @@ def run_playback(files, env, start_index=0, start_offset=0.0, folder_paths=None)
                         # 明确很短的音频(<=2s)正常播完不算失败；时长未知(0)
                         # 或秒退说明文件/解码有问题
                         failed = not (0 < duration <= 2.0)
-                    elif rc not in (0, None):
-                        failed = True           # 进程异常退出
+                    else:
+                        # USB 独占路径：该看的是 usbsink 的结论，不是 ffmpeg 的退出码。
+                        # 实测自然放完时 ffmpeg 收尾会以 -11(SIGSEGV) 退出（解码已结束、
+                        # 声音也完整），usbsink 则是干净退出(finished_ok=True)。
+                        # 以前只看 rc!=0 就判失败，于是每首自然切歌都多打一条"⚠️ 播放失败"。
+                        usb_ok = None
+                        try:
+                            if getattr(player, 'usb', None) is not None:
+                                usb_ok = player.usb.finished_ok()
+                        except Exception:
+                            usb_ok = None
+                        if usb_ok is True:
+                            failed = False
+                            if rc not in (0, None):
+                                _dbg('eof: usbsink 干净退出，ffmpeg rc=%s 忽略不计' % rc)
+                        elif usb_ok is False:
+                            failed = True
+                        elif rc not in (0, None):
+                            failed = True       # 进程异常退出
 
             # ==================== 动作处理 ====================
             if action == 'quit':
                 should_save_progress = True
                 break
+
+            if action == 'hotplug':
+                _pos = 0.0
+                try:
+                    _pos = player.current_position() or 0.0
+                except Exception:
+                    _pos = 0.0
+                print("  [USB] 检测到 USB 音频设备插入，切到独占输出（从 %.0f 秒接着放）" % _pos)
+                try:
+                    player.stop()
+                except Exception:
+                    pass
+                ctx.hot_offset = _pos
+                is_first_play = True
+                should_save_progress = False
+                continue
 
             if isinstance(action, tuple) and action[0] == 'switch':
                 index = action[1]
@@ -670,6 +1226,13 @@ def run_playback(files, env, start_index=0, start_offset=0.0, folder_paths=None)
                 continue
 
             if isinstance(action, tuple) and action[0] == 'play_playlist':
+                # 切列表之前，先把当前这首的位置存进"原列表"的存档
+                try:
+                    if ctx.file_path:
+                        save_resume(ctx.playlist_name or '', ctx.file_path,
+                                    player.current_position())
+                except Exception:
+                    pass
                 from utils.playlists import get_tracks
                 name = action[1]
                 tracks = get_tracks(name)
@@ -687,6 +1250,11 @@ def run_playback(files, env, start_index=0, start_offset=0.0, folder_paths=None)
                 fail_streak = 0
                 ctx.fail_streak = 0
                 ctx.playlist_name = name
+                try:
+                    from utils.storage import save_playlist_context
+                    save_playlist_context(name)
+                except Exception:
+                    pass
                 print(get_str("pl_play", name=name, total=total))
                 continue
 
@@ -705,7 +1273,30 @@ def run_playback(files, env, start_index=0, start_offset=0.0, folder_paths=None)
                 fail_streak = 0
                 ctx.fail_streak = 0
                 ctx.playlist_name = '默认'
+                try:
+                    from utils.storage import save_playlist_context
+                    save_playlist_context('')
+                except Exception:
+                    pass
                 print(get_str("pl_play", name='默认', total=total))
+                continue
+
+            if isinstance(action, tuple) and action[0] == 'prune':
+                opts = action[1] if len(action) > 1 and isinstance(action[1], dict) else {}
+                cur_file = ctx.file_path
+                result = _prune_media(ctx, files, folder_paths, player,
+                                      video=bool(opts.get('video')),
+                                      paths=opts.get('paths') or None,
+                                      recursive=opts.get('recursive'))
+                total = len(files)
+                fail_streak = 0
+                ctx.fail_streak = 0
+                if result is None:
+                    continue
+                index = result[0]
+                ctx.index = index
+                if cur_file and cur_file in files and ctx.meta:
+                    skip_restart = True          # 还在放就接着放，不重开
                 continue
 
             if action == 'rescan' or (isinstance(action, tuple) and action[0] in ('rescan', 'refresh')):
@@ -751,6 +1342,7 @@ def run_playback(files, env, start_index=0, start_offset=0.0, folder_paths=None)
 
             # ---- 独占中途断开：不算播放失败，换系统输出重放这首 ----
             if action == 'eof' and getattr(player, 'usb_died', None) and player.usb_died():
+                _dbg('命中"独占中途断开"分支 -> 重放这首')
                 try:
                     from utils import usbdac
                     print('  [USB] 独占中途断开（设备被拔或系统收回），这首改用系统输出重放')
@@ -786,7 +1378,7 @@ def run_playback(files, env, start_index=0, start_offset=0.0, folder_paths=None)
                         if why or usbdac.usb_disabled_this_session():
                             print('  ⚠️ 这一轮失败和 USB 独占有关：%s' % (why or '独占启动失败'))
                             print('     独占问题不算文件损坏，输入 set-usb panic 可一键停独占')
-                            print('     然后按提示恢复系统音频（多数情况拔插一次小尾巴就够）')
+                            print('     然后按提示恢复系统音频（多数情况拔插一次 USB 声卡就够）')
                             print('     要继续听歌：输入 set-usb off 再 replay')
                     except Exception:
                         pass
@@ -796,7 +1388,17 @@ def run_playback(files, env, start_index=0, start_offset=0.0, folder_paths=None)
                 fail_streak = 0
                 ctx.fail_streak = 0
 
+            try:
+                _dbg('before-advance: mode=%s file=%s' % (
+                    'usb' if getattr(player, 'usb', None) is not None else 'mpv',
+                    (ctx.file_path or '').split('/')[-1]))
+            except Exception:
+                pass
+
             # ---- 自动切歌 ----
+            _dbg('action=%r loop=%s listloop=%s index=%s total=%s' % (
+                action, getattr(ctx, 'loop_mode', None),
+                getattr(ctx, 'list_loop_mode', None), index, total))
             if action == 'eof':
                 if ctx.random_mode:
                     index = _random_index(total)
@@ -813,15 +1415,24 @@ def run_playback(files, env, start_index=0, start_offset=0.0, folder_paths=None)
                 pass
             else:
                 index += 1
+            try:
+                _dbg('decide: action=%s -> next_index=%s' % (action, index))
+            except Exception:
+                pass
 
     finally:
         pos_to_save = player.current_position()
         player.stop()
+        _wake_lock(False)
         if should_save_progress and ctx.file_path:
-            save_progress(ctx.file_path, pos_to_save)
+            save_progress(ctx.file_path, pos_to_save)          # 兼容旧的顶层字段
+            try:
+                save_resume(ctx.playlist_name or '', ctx.file_path, pos_to_save)
+            except Exception:
+                pass
             print(get_str("quit_msg"))
         else:
-            clear_progress()
+            clear_progress(ctx.playlist_name or '')
         print(get_str("finished"))
 
 # ==================== 扫描与过滤辅助函数 ====================
@@ -911,11 +1522,17 @@ def _usb_autostart():
             return
         ok, why = usbdac.have_tools()
         if not ok:
-            print('  [USB] 已开启独占，但' + why)
-            return
-        devs = usbdac.list_devices()
+            # 上次开着独占、这次换了机器/清过家目录 → 缺 libusb 或缺产物：
+            # 先 apt 装 + 现场编译，不行就退回系统输出，绝不阻塞播放。
+            ok, why = usbdac.ensure_ready()
+            if not ok:
+                print('  [USB] 已开启独占，但%s' % why)
+                print('  [USB] 本次运行改用系统输出（不影响播放）')
+                usbdac.disable_usb_session('独占组件不可用')
+                return
+        devs = usbdac.list_devices(force=True)
         if not devs:
-            print('  [USB] 已开启独占，但当前没插小尾巴：本次运行先用系统输出，'
+            print('  [USB] 已开启独占，但当前没有 USB 音频设备：本次运行先用系统输出，'
                   '插上后重开播放器即可')
             usbdac.disable_usb_session('设备未插入')
             return
@@ -924,7 +1541,7 @@ def _usb_autostart():
         print('  [USB] 正在确认独占授权…（若弹窗请点【确定】）')
         ok, text = usbdac.request_permission(devs[0])
         if ok:
-            print('  [USB] 独占就绪：%s' % devs[0])
+            print('  [USB] 授权已确认：%s（真正抢占发生在播放时）' % devs[0])
         else:
             print('  [USB] 授权没成功：%s' % text)
             print('  [USB] 本次播放将自动回退系统输出；可用 usb off 关掉独占')
@@ -932,7 +1549,41 @@ def _usb_autostart():
         print('  [USB] 初始化异常：%s' % exc)
 
 
+
+# ==================== wake lock（防息屏限流） ====================
+_WAKELOCK = {'on': False}
+
+
+def _wake_lock(enable=True):
+    """借 Termux API 的 wake lock 防止息屏后 CPU 被限流（卡顿的头号嫌疑）。"""
+    import shutil
+    import subprocess
+    name = 'termux-wake-lock' if enable else 'termux-wake-unlock'
+    if not shutil.which(name):
+        return False
+    if _WAKELOCK['on'] == bool(enable):
+        return True
+    try:
+        subprocess.run([name], timeout=10,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _WAKELOCK['on'] = bool(enable)
+        if enable:
+            print('  [防卡顿] 已获取 wake lock（息屏/后台不再被限流）')
+        return True
+    except Exception:
+        return False
+
+
+def _wake_lock_status():
+    return '已持有' if _WAKELOCK['on'] else '未持有'
+
+
 def start_playback(folder_paths):
+    try:
+        from utils.storage import ensure_progress_file
+        ensure_progress_file()
+    except Exception:
+        pass
     if isinstance(folder_paths, str):
         folder_paths = [folder_paths]
 
@@ -944,8 +1595,14 @@ def start_playback(folder_paths):
         print_environment_error(errors)
         return
 
-    # 1. 优先加载缓存
-    files = load_scan_cache()
+    # 1. 优先加载缓存（v2：只认本机+当前扫描根那一份）
+    files, _cinfo = load_scan_cache(folder_paths)
+    _reason = (_cinfo or {}).get('reason')
+    if files and _reason == 'prefix':
+        print("  ↻ 复用同设备其它存储根下的缓存（%d 首），稍后只补扫缺失部分"
+              % len(files))
+    elif files and _reason == 'legacy':
+        print("  ↳ 检测到旧版缓存，已按当前设备接管（原数据仍保留在 legacy 里）")
     if files:
         # 跨平台/换设备后缓存里可能全是从别处带来的失效路径：先筛一遍
         alive = [f for f in files if os.path.exists(f)]
@@ -963,7 +1620,7 @@ def start_playback(folder_paths):
         print(get_str("cache_missing"))
         files = scan_and_filter_audio(folder_paths)
         if files:
-            save_scan_cache(files)
+            save_scan_cache(files, folder_paths)
 
     if not files:
         print(get_str("no_audio"))
@@ -972,8 +1629,41 @@ def start_playback(folder_paths):
     total = len(files)
     print(get_str("found_audio", total=total))
 
-    # 2. 读取上次播放进度
-    last_file, last_pos = load_progress()
+    # 1.9 恢复上次的歌单（用户切到别的列表后，下次启动应该接着那个列表）
+    try:
+        from utils.storage import load_playlist_context
+        _pl = load_playlist_context()
+    except Exception:
+        _pl = None
+    if _pl:
+        from utils.playlists import get_tracks
+        _tracks = get_tracks(_pl) or []
+        _tracks = [t for t in _tracks if os.path.exists(t)]
+        if _tracks:
+            files = _tracks
+            total = len(files)
+            print("  ↻ 接着上次的歌单：%s（%d 首）" % (_pl, total))
+        else:
+            print("  ⚠️ 上次的歌单 %s 打不开或已空，改用默认列表" % _pl)
+            try:
+                from utils.storage import save_playlist_context
+                save_playlist_context('')
+            except Exception:
+                pass
+
+    # 1.95 清理 progress.json 里已经搬到 dac_profiles.json 的设备设置
+    try:
+        from utils import dacprofiles as _dp
+        from utils.storage import prune_settings
+        prune_settings(_dp.DEVICE_SCOPED)
+    except Exception:
+        pass
+
+    # 2. 读取上次播放进度（按列表分别取）
+    _pl_key = _pl or ''
+    last_file, last_pos = load_resume(_pl_key)
+    if not last_file:
+        last_file, last_pos = load_progress()
     resume_index = 0
     resume_offset = 0.0
     if last_file and last_file in files:
@@ -987,6 +1677,10 @@ def start_playback(folder_paths):
     if is_termux:
         env['SDL_AUDIODRIVER'] = 'opensl'
 
+    # 3.54 播放期间持有 wake lock：Android 会在息屏/后台时给普通 App 限流，
+    #      Termux 拿不到音频焦点和前台服务优先级，很容易被降频导致 mpv 断流。
+    _wake_lock(True)
+
     # 3.55 输出通道说明（默认 AudioTrack/AAudio 低处理直通）
     try:
         from utils import output as _out
@@ -999,6 +1693,8 @@ def start_playback(folder_paths):
 
     set_prompt(None)
     print(get_str("hint"))
+    print("  [日志] 遇到异常或想反馈问题：log start 开始采集 → 复现问题 → "
+          "log stop → report 生成诊断包（可直接贴 issue）")
     start_input_worker()
 
     # 4. 正式启动核心引擎

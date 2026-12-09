@@ -9,7 +9,14 @@ SRC="$(cd "$(dirname "$0")/.." && pwd)"
 RATE="${1:-48000}"
 BITS="${2:-24}"
 SECS="${3:-3}"
-LAUNCHER="$HOME/audioplayer_usb/bin/usbsink-launch"
+# 产物在哪由 usbdac 决定（项目 bin/<ABI>/ 会先同步到家目录再执行）
+LAUNCHER="$(cd "$SRC" && python3 -c "
+import sys; sys.path.insert(0, '.')
+from utils import usbdac
+_, missing = usbdac.ensure_bin()
+print(usbdac.LAUNCH)
+" 2>/dev/null || echo "")"
+[ -n "$LAUNCHER" ] || LAUNCHER="$HOME/.local/share/audioplayer/bin/$(uname -m | sed 's/^aarch64$/arm64-v8a/;s/^arm.*/armeabi-v7a/')/usbsink-launch"
 
 [ -x "$LAUNCHER" ] || { echo "缺少 $LAUNCHER，先跑 bash tools/build.sh"; exit 1; }
 
