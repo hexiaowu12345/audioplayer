@@ -119,7 +119,7 @@ bash tools/build.sh armeabi-v7a
 | `info` / `i` | 当前歌曲详细信息（含位深链路、重采样、最终输出） |
 | `status` / `st` | 播放状态 |
 | `ls` | 查看播放列表（`ls 20` 看前 20 首，`ls -all` 看全部） |
-| `find [歌单名] <关键字/编号>` | 搜索指定歌单 |
+| `find [歌单名] <关键字/编号>` | 搜索指定歌单的歌曲(不填歌单时默认当前歌单) |
 | `pl` | 歌单（`pl help` 看用法，含挪位置写法） |
 | `help` | 帮助（`help play` / `help pl` / `help set` / `help sys` / `help all`） |
 | `quit` / `q` | 退出 |
