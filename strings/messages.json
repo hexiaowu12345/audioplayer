@@ -112,7 +112,7 @@
     "ns_unknown": "⚠️ 没有这个分类: {name}（可用: 播放控制 / 歌单 / 设置 / 系统）",
     "help_basic_title": "📖 基础命令",
     "help_ns_title": "📂 功能分类（输入分类名进入，或用 分类-命令 直接使用）",
-    "help_hint_footer": "看某类详情: help <分类名>     看全部: help all",
+    "help_hint_footer": "看某类详情: help <分类名>     看全部: help all\n子命令一般还有别名（如 pl create=new、usb tone=test、volkeys volbtn=notifyvol），具体见 help <分类>",
     "help_group_title": "📂 {name} 分类",
     "help_group_hint": "进入方式: {ns}    分类内可直接敲本类命令（不带前缀）    跨分类: {ns}-命令 或先 back    返回顶层: back",
     "unknown_cmd_hint": "︖ 未知指令: {name}\n   你是不是想输入: {hint}（只是提示，没有执行）",

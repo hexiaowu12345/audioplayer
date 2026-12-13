@@ -70,6 +70,8 @@ class Player:
         self.usb = None          # 非 None 时走 USB 独占输出（无 root）
         self._usb_died = False
         self._last_was_usb = False   # 上一首是不是我们自己独占放的（决定切歌要等多久）
+        self._external_volume = False  # True = 音量交给系统通道管（mpv 保持 100%）
+        self._bridge_active = False    # 音量键桥是否在跑（由 engine 维护）
 
     def _build_cmd(self, file_path):
         is_ffplay = 'ffplay' in os.path.basename(FFPLAY_PATH).lower()
@@ -93,7 +95,12 @@ class Player:
                 cmd += extra_player_args()   # 老方案（root + ALSA，已废弃，兜底用）
             else:
                 cmd += xargs                 # 新方案：ALSA hw: / WASAPI 独占
-            if getattr(self, '_mpv_volume', None) is not None:
+            # 音量由系统通道管的时候（volkeys 桥在跑 + 没走独占），
+            # mpv 自己必须保持 100%：否则系统音量 × mpv 音量 = 双重衰减，
+            # 系统调到 5/15 以下就几乎听不见了（用户实测的现象就是这个）。
+            if getattr(self, '_external_volume', False):
+                cmd.append('--volume=100')
+            elif getattr(self, '_mpv_volume', None) is not None:
                 cmd.append('--volume=%d' % int(self._mpv_volume))
             if self.start_offset:
                 cmd += [f'--start=+{self.start_offset:.3f}']
@@ -112,8 +119,12 @@ class Player:
             return None
 
     def _ipc_path(self):
-        d = os.environ.get('TMPDIR') or '/tmp'
-        return os.path.join(d, 'audioplayer_mpv.sock')
+        try:
+            from utils import paths as _paths
+            return _paths.tmpdir('audioplayer_mpv.sock')
+        except Exception:
+            d = os.environ.get('TMPDIR') or '/tmp'
+            return os.path.join(d, 'audioplayer_mpv.sock')
 
     def _ipc_send(self, command):
         """通过 mpv 的 IPC socket 发命令（实时调音量就用它）。"""
@@ -130,7 +141,13 @@ class Player:
             return False
 
     def _errlog_path(self):
-        for d in (os.environ.get('TMPDIR'), '/data/data/com.termux/files/usr/tmp',
+        _tmp = None
+        try:
+            from utils import paths as _paths
+            _tmp = _paths.tmpdir()
+        except Exception:
+            _tmp = os.environ.get('TMPDIR')
+        for d in (_tmp, os.environ.get('TMPDIR'),
                   os.path.dirname(os.path.dirname(os.path.abspath(__file__)))):
             if d and os.path.isdir(d):
                 p = os.path.join(d, 'audioplayer_last.log')
@@ -164,8 +181,17 @@ class Player:
         # 独占输出：Termux 走 usbsink(usbfs)，Linux/Windows 走 mpv 的 ALSA/WASAPI 独占
         from utils import exclusive
         self._excl = exclusive.get_config()
+        # 独占改成"本次运行手动开"：没敲过 usb on 就一律走系统输出。
+        # （设置里存着的"上次开着"只能决定菜单显示，不再自动抢设备）
+        if self._excl and self._excl.get('backend') == 'termux' \
+                and not usbdac.usb_armed():
+            self._excl = None
         if self._excl and usbdac.usb_disabled_this_session():
             self._excl = None      # 本次运行已降级，别再每首都卡一秒
+        # 走系统通道 + 音量键桥在跑 => 音量交给 STREAM_MUSIC，mpv 保持 100%
+        # （否则系统音量 × mpv 音量 = 双重衰减，系统调到 5/15 以下几乎没声）
+        self._external_volume = (self._excl is None) and bool(
+            getattr(self, '_bridge_active', False))
         self._mpv_volume = None
         self._src_rate = 0
         self._usb_rate_retry = False      # "猜的采样率"只允许重试一次/首
@@ -307,6 +333,8 @@ class Player:
                 log = self.usb.failed_log(5)
                 if rc == 7 or '占用' in log:
                     hint += '（判定：有别的音频正在使用这块声卡）'
+                elif rc == 3 or '权限' in log or 'permission' in log.lower():
+                    hint += '（判定：没拿到设备授权 —— 先在终端输入 usb on，弹窗点【确定】）'
                 raise RuntimeError('%s　%s' % (hint, log))
             try:
                 from core.engine import _dbg as _eng_dbg
@@ -343,11 +371,22 @@ class Player:
             # 换成设备默认档位（48k）再试一次。不然 44.1k 的源会永远走系统输出。
             if guessed_rate and not getattr(self, '_usb_rate_retry', False):
                 self._usb_rate_retry = True
+                _msg = str(exc)
+                # 只有"设备不接受这个格式/这一档采样率"才记进坏档位。
+                # 别的失败（Termux:API 卡住、接口被占、授权被拒）跟采样率无关，
+                # 记下来会永久把 44.1k 拉黑（实测就这么被误伤过）。
+                _fmt_fail = any(k in _msg for k in ('退出码 6', '不接受', '格式协商',
+                                                   '采样率', 'format'))
                 try:
-                    usbdac.mark_rate_bad(rate)
+                    if _fmt_fail:
+                        usbdac.mark_rate_bad(rate)
                     self._usb_rate_guessed = rate
-                    print('  [USB] %d Hz 起不来（%s）' % (int(rate), str(exc)[:60]))
-                    print('  [USB] 已把这一档记进"坏档位"，改用设备默认档位重试一次')
+                    print('  [USB] %d Hz 起不来（%s）' % (int(rate), _msg[:60]))
+                    if _fmt_fail:
+                        print('  [USB] 已把这一档记进"坏档位"，改用设备默认档位重试一次')
+                    else:
+                        print('  [USB] 和采样率无关，不改记忆，直接用设备默认档位重试一次')
+                        print('         （想清空坏档位记忆：usb rate auto）')
                 except Exception:
                     pass
                 return self._start_usb(file_path, cfg)
@@ -409,6 +448,9 @@ class Player:
                     return True
         except Exception:
             pass
+        if getattr(self, '_external_volume', False):
+            # 系统通道：音量由 STREAM_MUSIC 决定，这里不改 mpv（否则双重衰减）
+            return False
         # mpv 在跑：走 IPC 立刻改，不用等下一首
         if self.proc is not None and self.proc.poll() is None:
             if self._ipc_send(['set_property', 'volume', pct]):

@@ -24,13 +24,14 @@ import json
 import os
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FILE = os.path.join(_ROOT, 'dac_profiles.json')
+FILE = os.path.join(_ROOT, 'user_data', 'dac_profiles.json')
 
 # 这些键是"设备相关"的：改动只写进当前这台 DAC，不动全局
 DEVICE_SCOPED = {
     # USB 独占 / 发包
     'usb_micro_level', 'usb_micro_hz', 'usb_micro', 'usb_urb_count', 'usb_lead_ms',
     'usb_rate_lock', 'usb_warmup', 'usb_known_rates', 'usb_only_rates',
+    'usb_bits_lock', 'usb_bad_rates', 'usb_vol_boost',
     'usb_buffer_ms', 'usb_release_wait', 'usb_reconfig_wait', 'ex_force',
     # 音量
     'volume_mode', 'volume_step', 'usb_volume_pct',
@@ -47,6 +48,8 @@ DEFAULT_DEVICE_SETTINGS = {
     'usb_urb_count': 10,
     'usb_lead_ms': 60.0,
     'usb_rate_lock': 0,
+    'usb_bits_lock': 0,
+    'usb_vol_boost': 10,
     'usb_warmup': True,
     'usb_known_rates': [],
     'volume_mode': 'sw',

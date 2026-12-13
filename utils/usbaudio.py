@@ -3,7 +3,7 @@ import sys
 import json
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CONFIG_FILE = os.path.join(_ROOT, 'usb_audio.json')
+CONFIG_FILE = os.path.join(_ROOT, 'user_data', 'usb_audio.json')
 
 
 def load_config():

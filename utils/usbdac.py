@@ -22,7 +22,7 @@ import signal
 import subprocess
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CONFIG_FILE = os.path.join(_ROOT, 'usb_exclusive.json')   # 老版本用，仅作迁移来源
+CONFIG_FILE = os.path.join(_ROOT, 'user_data', 'usb_exclusive.json')  # 老版本用，仅作迁移来源
 
 LEGACY_BIN_DIR = os.path.expanduser('~/audioplayer_usb/bin')     # 老位置，只做兜底
 RUNTIME_DIR = os.path.expanduser('~/.local/share/audioplayer/bin')  # 运行时副本（能执行）
@@ -252,6 +252,65 @@ def sweep_sinks():
     return killed
 
 
+def kill_termux_usb_wrappers():
+    """清掉残留的 termux-usb 包装进程（它们拿着设备 fd，接口就一直算被占着）。
+
+    只匹配"跑 usbsink / usbprobe 的"那种，不会碰 termux-usb -l 这类查询。
+    """
+    if not shutil.which('pkill'):
+        return 0
+    killed = 0
+    for pat in ('termux-usb .*-e .*usbsink', 'termux-usb .*-e .*usbprobe'):
+        try:
+            r = subprocess.run(['pkill', '-TERM', '-f', pat],
+                               capture_output=True, text=True, timeout=8)
+            if r.returncode == 0:
+                killed += 1
+        except Exception:
+            pass
+    return killed
+
+
+def release_all(verbose=False, wait=0.4):
+    """把 USB 独占彻底收干净（= set-usb off + set-usb cleanup 两件事合一）。
+
+    实测只做 off 不够：走 termux-usb 的包装进程可能还拿着设备 fd，
+    系统那头会认为接口仍被占用；必须把包装进程也清掉才算干净。
+    步骤：
+      1) 解除"本次武装"+ 关掉独占设置
+      2) 清残留 usbsink（sweep_sinks）
+      3) 清残留 termux-usb 包装进程
+      4) 稍等一下让内核把接口还给 snd-usb-audio
+    """
+    info = {'disabled': True, 'sinks': 0, 'wrappers': 0}
+    try:
+        disarm_usb()
+    except Exception:
+        pass
+    try:
+        save_config({'enabled': False})
+    except Exception:
+        pass
+    try:
+        from utils import exclusive
+        exclusive.save_config(False)
+    except Exception:
+        pass
+    info['sinks'] = 1 if sweep_sinks() else 0
+    info['wrappers'] = kill_termux_usb_wrappers()
+    try:
+        time.sleep(max(0.0, min(2.0, wait)))
+    except Exception:
+        pass
+    if verbose:
+        # 说明：有时候 termux-usb 包装的 cmdline 里就带着 usbsink 路径，
+        # 会被 sweep_sinks 一并清掉（所以 wrappers 计数可能是 0，但其实已经干净了）
+        cleaned = info['sinks'] or info['wrappers']
+        print('  [USB] 已关闭独占设置；%s'
+              % ('残留的独占进程/包装已清理' if cleaned else '没有残留进程'))
+    return info
+
+
 def ensure_guard():
     """把 Termux 层面的看门狗拉起来（单实例，靠 usb_guard.sh 自己判断）。"""
     if not os.path.isfile(GUARD):
@@ -375,7 +434,7 @@ def current_dac_name():
     # 兜底：直接从拓扑缓存里读产品名。
     # 这里【不能】调 get_profile()：那条路是
     #   get_profile → pick_device → _settings → current_dac_name
-    # 绕回来就无限递归（v1.3.1 的启动崩溃就是这么来的）。
+    # 绕回来就无限递归（v1.4.0 的启动崩溃就是这么来的）。
     try:
         d = load_profiles()
         prof = (d.get('profiles') or {}).get(key) or {}
@@ -630,6 +689,55 @@ def set_rate_lock(rate):
     return rate
 
 
+BITS_FLEX = 'f32'          # "32bit 灵活"：能送 32 就送，不行自动降 24 / 16
+
+
+def get_bits_lock():
+    """强制输出位深。
+
+    返回 0（跟随源文件）/ 16 / 24 / 32 / 'f32'（32bit 灵活：float32 计算精度，
+    设备能收 32 bit 直送，收不了就自动降到 24 或 16）。
+    """
+    v = _settings().get('usb_bits_lock')
+    if isinstance(v, str):
+        v = v.strip().lower()
+        if v in ('f32', '32f', 'float', 'float32', 'flt'):
+            return BITS_FLEX
+        try:
+            v = int(float(v))
+        except Exception:
+            return 0
+    try:
+        v = int(v or 0)
+    except Exception:
+        return 0
+    return v if v in (16, 24, 32) else 0
+
+
+def set_bits_lock(bits):
+    if isinstance(bits, str):
+        b = bits.strip().lower()
+        if b in ('f32', '32f', 'float', 'float32', 'flt', '灵活'):
+            _patch_settings({'usb_bits_lock': BITS_FLEX})
+            return BITS_FLEX
+    try:
+        bits = int(bits or 0)
+    except Exception:
+        bits = 0
+    if bits not in (0, 16, 24, 32):
+        bits = 0
+    _patch_settings({'usb_bits_lock': bits})
+    return bits
+
+
+def bits_lock_note():
+    """给界面用的一句话。"""
+    v = get_bits_lock()
+    if v == BITS_FLEX:
+        return '32 bit 灵活（float32 精度，设备收不了就自动降 24/16）'
+    return ('%d bit（锁定）' % v) if v else '跟随源文件'
+
+
 def get_volume_mode():
     return 'sw' if _settings().get('volume_mode') == 'sw' else 'hw'
 
@@ -744,15 +852,15 @@ MICRO_CHOICES = (1000, 2000, 4000, 8000)   # 发包粒度（每秒多少包）
 MICRO_LEVELS = [
     {"lv": 0, "name": "insane", "hz": 8000, "urbs": 32, "lead": 8.0,
      "note": "125µs/包 + 32 URB + 领先 8ms：极限档，队列最深、余量最小"},
-    {"lv": 1, "name": "turbo", "hz": 8000, "urbs": 24, "lead": 15.0,
+    {"lv": 1, "name": "turbo", "hz": 8000, "urbs": 24, "lead": 20.0,
      "note": "125µs/包 + 24 URB + 领先 15ms：激进档"},
-    {"lv": 2, "name": "standard", "hz": 8000, "urbs": 16, "lead": 30.0,
+    {"lv": 2, "name": "standard", "hz": 8000, "urbs": 16, "lead": 45.0,
      "note": "125µs/包 + 16 URB + 领先 30ms：标准微帧档（推荐起点）"},
-    {"lv": 3, "name": "half", "hz": 4000, "urbs": 8, "lead": 30.0,
+    {"lv": 3, "name": "half", "hz": 4000, "urbs": 8, "lead": 45.0,
      "note": "250µs/包 + 8 URB：压力中等"},
-    {"lv": 4, "name": "quarter", "hz": 2000, "urbs": 8, "lead": 40.0,
+    {"lv": 4, "name": "quarter", "hz": 2000, "urbs": 8, "lead": 50.0,
      "note": "500µs/包 + 8 URB：更省，突发更大"},
-    {"lv": 5, "name": "coarse", "hz": 1000, "urbs": 10, "lead": 60.0,
+    {"lv": 5, "name": "coarse", "hz": 1000, "urbs": 10, "lead": 80.0,
      "note": "1ms/包 + 10 URB：最省，48k 可能没声（会退回 44.1k）"},
 ]
 
@@ -836,7 +944,11 @@ def known_bad_rates():
 
 
 def mark_rate_bad(hz):
-    """某档采样率实测起不来（开流失败 / 没声音）：记一笔，下次不再优先试它。"""
+    """某档采样率实测起不来（设备明确不接受这个格式）：记一笔，下次不再优先试它。
+
+    注意只有"格式/采样率被拒"才该调这里。Termux:API 卡住、接口被占、授权失败
+    这些和采样率无关，记下来会把好好的一档永久拉黑。
+    """
     hz = int(hz or 0)
     if hz <= 0:
         return known_bad_rates()
@@ -844,6 +956,15 @@ def mark_rate_bad(hz):
     cur.add(hz)
     _patch_settings({'usb_bad_rates': sorted(cur)})
     return sorted(cur)
+
+
+def clear_bad_rates():
+    """清空坏档位记忆（usb rate auto 会顺手调一次）。"""
+    try:
+        _patch_settings({'usb_bad_rates': []})
+    except Exception:
+        pass
+    return []
 
 
 def get_micro_hz():
@@ -907,6 +1028,80 @@ def set_usb_volume(pct):
     return pct
 
 
+def get_log_level(default=1):
+    """usb_sink.log 的详细级别：0 只记异常 / 1 健康 5 秒一行 / 2 每秒全量。"""
+    try:
+        v = _settings().get('usb_log_level')
+        if v is None:
+            return int(default)
+        return max(0, min(2, int(v)))
+    except Exception:
+        return int(default)
+
+
+def set_log_level(level):
+    level = max(0, min(2, int(level)))
+    _patch_settings({'usb_log_level': level})
+    return level
+
+
+def pack_log(path, keep=1):
+    """把日志压成 path + '.1.gz'（保留最近 keep 份），原文件清空。
+
+    文本日志压缩率通常 8~15 倍，usb_sink.log 这种"每秒一行"的尤其明显。
+    用 gzip 而不是直接改名：磁盘占用立刻降下来，内容也一条不少。
+    """
+    import gzip
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) <= 0:
+            return False
+        dst = path + '.1.gz'
+        if keep <= 1:
+            pass
+        else:
+            for i in range(keep, 0, -1):
+                src_i = path + '.1.gz' if i == 1 else path + ('.%d.gz' % i)
+                dst_i = path + ('.%d.gz' % (i + 1))
+                if os.path.exists(src_i):
+                    try:
+                        os.replace(src_i, dst_i)
+                    except Exception:
+                        pass
+        with open(path, 'rb') as fin, gzip.open(dst, 'wb', compresslevel=9) as fout:
+            while True:
+                chunk = fin.read(1 << 20)
+                if not chunk:
+                    break
+                fout.write(chunk)
+        open(path, 'w').close()          # 截断当前文件，继续往里写
+        return True
+    except Exception:
+        return False
+
+
+def get_vol_boost(default=10):
+    """硬件音量的响度补偿（百分点，默认 +10）。
+
+    硬件音量走的是 gain = p^1.8 的感知曲线：vol 50 只相当于 -10.8 dB，
+    小尾巴推耳机偏小。这个补偿把"要下发给设备的百分比"整体抬 N 个点
+    （50 -> 60 大约多 2.8 dB），100% 封顶。
+    0 = 关闭补偿，回到原来的曲线。
+    """
+    try:
+        v = _settings().get('usb_vol_boost')
+        if v is None:
+            return int(default)
+        return max(0, min(40, int(v)))
+    except Exception:
+        return int(default)
+
+
+def set_vol_boost(pct):
+    pct = max(0, min(40, int(pct)))
+    _patch_settings({'usb_vol_boost': pct})
+    return pct
+
+
 def volume_percent(step=None):
     """50 格 -> 0~100%（每格 2%）。"""
     if step is None:
@@ -930,6 +1125,28 @@ def legacy_import():
         pass
 
 
+# ==================== 本次运行是否"已武装"独占 ====================
+# 用户要求：不要自动恢复独占，也不要每 5 秒去轮询设备。
+# 所以独占改成"手动开"：只有这一次运行里敲过 usb on（并且授权成功）才走独占，
+# 重开播放器就回到系统输出，直到再次 usb on。
+_SESSION = {'armed': False}
+
+
+def usb_armed():
+    return bool(_SESSION.get('armed'))
+
+
+def arm_usb():
+    _SESSION['armed'] = True
+    reset_usb_session()          # 顺便清掉"本次不再尝试"的锁
+    return True
+
+
+def disarm_usb():
+    _SESSION['armed'] = False
+    return True
+
+
 _NOTICE_ONCE = {'usb_unsupported': False}
 _VOLNOTE = {'said': False}          # "这设备没音量单元"只提示一次，别每首歌刷
 
@@ -943,6 +1160,10 @@ def should_try_usb():
     legacy_import()
     cfg = load_config()
     if not cfg.get('enabled'):
+        return False
+    if not usb_armed():
+        # 设置里存着"上次开着"，但这次没手动 usb on —— 不碰设备，老老实实走系统输出。
+        # 以前这里会自动抢设备，于是没授权也会"以为独占成功"，还会把歌浪费掉。
         return False
     ok, why = usb_supported()
     if not ok:
@@ -1139,7 +1360,8 @@ def ensure_ready(verbose=True, allow_install=True):
 # 调用太密会出现 "Termux:API Error: Connection refused"（客户端已经死了/被 Ctrl+C 打断，
 # API 那边回结果时没人接），实测一次崩溃能刷出好几条。
 # 这里加一个很短的缓存：2 秒内复用上一次结果，设备列表本来也不会 2 秒变一次。
-_DEVS_CACHE = {'t': 0.0, 'v': [], 'ok': False, 'timeouts': 0, 'err': ''}
+_DEVS_CACHE = {'t': 0.0, 'v': [], 'ok': False, 'asked': False,
+               'timeouts': 0, 'err': ''}
 _DEVS_TTL = 2.0
 # termux-usb -l 的正常耗时是几十毫秒；卡住时它会一直挂着不回。
 # 以前超时给 15 秒，一旦 Termux:API 那边没响应，主循环就被钉住 15 秒 ——
@@ -1154,6 +1376,8 @@ def _sweep_stuck_termux_api():
     模式里用 lis[t] 是为了让 pkill 自己的命令行不匹配这个正则。
     """
     try:
+        if not shutil.which('pkill'):    # Windows 没有 pkill
+            return
         subprocess.run(['pkill', '-f', 'termux-api Usb -a lis[t]'],
                        capture_output=True, timeout=5)
     except Exception:
@@ -1167,6 +1391,10 @@ def list_devices(force=False, ttl=None, timeout=None):
     保留上一次成功的结果，并把 ok 标成 False，让上层能区分
       "查到了，确实没设备"  和  "没查成功，不知道"。
     """
+    if not HAS_TERMUX_USB:
+        # 非 Android（Windows/桌面 Linux）：没有 termux-usb，直接返回空，
+        # 免得每次都触发一次 FileNotFoundError
+        return []
     now = time.time()
     if not force and now - _DEVS_CACHE['t'] < (ttl if ttl is not None else _DEVS_TTL):
         return list(_DEVS_CACHE['v'])
@@ -1177,14 +1405,16 @@ def list_devices(force=False, ttl=None, timeout=None):
         out = (r.stdout or '').strip()
         data = json.loads(out) if out else []
         data = data if isinstance(data, list) else []
-        _DEVS_CACHE.update({'t': now, 'v': list(data), 'ok': True,
+        _DEVS_CACHE.update({'t': now, 'v': list(data), 'ok': True, 'asked': True,
                             'timeouts': 0, 'err': ''})
     except subprocess.TimeoutExpired:
-        _DEVS_CACHE.update({'t': now, 'ok': False, 'err': 'termux-usb -l 超时'})
+        _DEVS_CACHE.update({'t': now, 'ok': False, 'asked': True,
+                            'err': 'termux-usb -l 超时'})
         _DEVS_CACHE['timeouts'] = int(_DEVS_CACHE.get('timeouts') or 0) + 1
         _sweep_stuck_termux_api()
     except Exception as exc:
-        _DEVS_CACHE.update({'t': now, 'ok': False, 'err': str(exc)[:80]})
+        _DEVS_CACHE.update({'t': now, 'ok': False, 'asked': True,
+                            'err': str(exc)[:80]})
         _DEVS_CACHE['timeouts'] = int(_DEVS_CACHE.get('timeouts') or 0) + 1
     return list(_DEVS_CACHE['v'])
 
@@ -1195,6 +1425,13 @@ def devs_query_ok():
 
 
 def devs_query_failed():
+    """查询失败（超时/异常）。
+
+    注意：程序刚起来、一次都还没查过的时候返回 False ——
+    "还没问过"不等于"问失败了"，否则启动时 info 会把没插的设备也报成 USB 直连。
+    """
+    if not _DEVS_CACHE.get('asked'):
+        return False
     return not bool(_DEVS_CACHE.get('ok'))
 
 
@@ -1237,7 +1474,7 @@ def pick_device(prefer=None):
 
 
 # ==================== 设备拓扑档案（探测一次，缓存复用） ====================
-PROFILE_FILE = os.path.join(_ROOT, 'usb_devices.json')
+PROFILE_FILE = os.path.join(_ROOT, 'user_data', 'usb_devices.json')
 
 # 没探测过的设备用这份兜底：16bit / 48kHz，不猜时钟源、不猜音量单元
 DEFAULT_PROFILE = {
@@ -1446,9 +1683,25 @@ def get_profile(device=None):
         return _tagged(d['profiles'][key], 'cache')
     from utils.storage import load_settings
     vidpid = load_settings().get('usb_vidpid')
-    if vidpid and key == vidpid and vidpid in d['profiles'] \
-            and valid_profile(d['profiles'][vidpid]):
-        return _tagged(d['profiles'][vidpid], 'cache')
+    # 这个路径上记的是另一台设备（换了一条尾巴）→ 不许把老档案套上去，
+    # 否则 alt 表/位深全错，听感是一片电流声（老问题，别再犯）。
+    if dev and key and vidpid and key != vidpid:
+        return _tagged(DEFAULT_PROFILE, 'default')
+    # 路径对不上（拔插之后 /dev/bus/usb/001/002 变成 003 之类）时，按 VID:PID 认设备。
+    # 以前这里多写了一个 `key == vidpid` 的条件 —— key 是路径、vidpid 是 "06cb:1594"，
+    # 永远不相等，于是这条支路是死代码：信息页拿着兜底档案（只有 16bit / mps 192）
+    # 去算位深，明明设备有 24/32bit 的 alt，也会显示"设备吃不下 24 bit，降位"，
+    # 跟播放器那句"源位深 24 bit 设备支持"自相矛盾。
+    if vidpid and vidpid in d['profiles'] and valid_profile(d['profiles'][vidpid]):
+        prof = _tagged(d['profiles'][vidpid], 'cache')
+        # 顺手把新路径记下来，下次直接命中
+        if dev:
+            try:
+                d['paths'][dev] = vidpid
+                save_profiles(d)
+            except Exception:
+                pass
+        return prof
     if not dev:
         # 没插设备：允许用上次那台（只是为了显示信息）
         if vidpid and vidpid in d['profiles'] and valid_profile(d['profiles'][vidpid]):
@@ -1602,6 +1855,50 @@ def pick_rate(caps, want=0, allow_upsample=True):
     return 48000 if 48000 in rates else rates[0]
 
 
+def _apply_bits_lock(rate, bits, ch, profile, caps, notes):
+    """用户显式锁了位深就以用户为准；设备不支持 / 端点装不下就降一档并说明。
+
+    f32（32bit 灵活）例外：它本来就是"能送就送，不行降级"，
+    按 32 → 24 → 16 找第一个设备真的能跑的档位。
+    """
+    want = get_bits_lock()
+    if not want or not bits:
+        return bits
+    have = caps.get('bits') or [16]
+    if want == BITS_FLEX:
+        for cand in (32, 24, 16):
+            if cand not in have:
+                continue
+            if rate and not fits(rate, cand, ch, profile):
+                continue
+            if cand == 32:
+                notes.append('位深 32 bit 灵活模式：按 32 bit 直送'
+                             '（float32 计算精度，不额外做数值转换）')
+            elif cand < 32:
+                notes.append('位深 32 bit 灵活模式：这枚设备/端点给不了 32 bit，'
+                             '已按 %d bit 输出' % cand)
+            return cand
+        notes.append('位深 32 bit 灵活模式：连 %d bit 都装不下，按 %d bit 输出'
+                     % (min(have), min(have)))
+        return min(have)
+    cand = want
+    if cand not in have:
+        lower = [b for b in have if b <= cand]
+        cand = max(lower) if lower else min(have)
+        notes.append('位深锁定 %d bit，这枚设备没有这一档，改用 %d bit' % (want, cand))
+    if rate and not fits(rate, cand, ch, profile):
+        lower = [b for b in have if b < cand and fits(rate, b, ch, profile)]
+        if lower:
+            notes.append('位深锁定 %d bit，%d Hz 下端点装不下，已降到 %d bit'
+                         % (want, rate, max(lower)))
+            cand = max(lower)
+        else:
+            notes.append('位深锁定 %d bit，但 %d Hz 连 %d bit 都装不下'
+                         % (want, rate, min(have)))
+            return min(have)
+    return cand
+
+
 def choose_format(src_rate=0, src_bits=0, ch=2, perfect=None, profile=None, info=None):
     """按 DAC 能力 + 源文件选 (rate, bits)。
 
@@ -1690,17 +1987,23 @@ def choose_format(src_rate=0, src_bits=0, ch=2, perfect=None, profile=None, info
         # 采样率仍然遵守"锁定优先"：锁了 48k 就重采样到 48k，
         # 只有 auto（跟随源）或锁的值等于源时才不重采样。
         if src_bits and int(src_bits) in caps['bits']:
-            notes.append('源位深 %d bit 设备支持，按源位深输出' % int(src_bits))
+            notes.append('源位深 %d bit 设备支持' % int(src_bits))
         for bits in (32, 24, 16):
             if bits in caps['bits'] and fits(rate, bits, ch, profile):
                 if src_bits and int(src_bits) > 32 and bits == 32:
                     notes.append('源超过 32 bit，按 32 bit 输出')
-                return rate, bits, notes
+                elif src_bits and bits > int(src_bits) and not get_bits_lock():
+                    # 以前这里只写"按源位深输出"，但 perfect 其实会顶到更高档，
+                    # 信息页就跟着对不上（源 16bit，实际 alt 3 / 32bit）
+                    notes.append('极致完美：位深顶到 %d bit（源 %d bit，补零升位，不产生新信息）'
+                                 % (bits, int(src_bits)))
+                return rate, _apply_bits_lock(rate, bits, ch, profile, caps, notes), notes
         # 连 16bit 都塞不进：降采样率
         ceiling = max(caps['max_rate'].values() or [48000])
         notes.append('设备端点最大只能跑 %d Hz，%d Hz 无法零处理输出，已降为 %d Hz'
                      % (ceiling, rate, ceiling))
-        return pick_rate(caps, ceiling), 16, notes
+        return pick_rate(caps, ceiling), _apply_bits_lock(pick_rate(caps, ceiling), 16,
+                                                          ch, profile, caps, notes), notes
 
     bits = pick_bits(caps, src_bits)
     if src_bits and bits != int(src_bits):
@@ -1713,7 +2016,7 @@ def choose_format(src_rate=0, src_bits=0, ch=2, perfect=None, profile=None, info
                 notes.append('%d bit 装不下 %d Hz，位深降到 %d bit' % (bits, rate, b))
                 bits = b
                 break
-    return rate, bits, notes
+    return rate, _apply_bits_lock(rate, bits, ch, profile, caps, notes), notes
 
 
 def request_permission(device=None, timeout=90, progress=None):
@@ -1823,7 +2126,11 @@ class UsbSink(object):
     # ---- 控制 FIFO：播放器写音量，usbsink 实时应用（改的是小尾巴硬件音量） ----
     def _make_fifo(self):
         try:
-            d = os.environ.get('TMPDIR') or '/tmp'
+            try:
+                from utils import paths as _paths
+                d = _paths.tmpdir()
+            except Exception:
+                d = os.environ.get('TMPDIR') or '/tmp'
             path = os.path.join(d, 'usbsink_%d.ctl' % os.getpid())
             try:
                 os.remove(path)
@@ -1886,7 +2193,9 @@ class UsbSink(object):
                     'USBSINK_BITS': str(self.bits),
                     'USBSINK_CH': str(self.ch),
                     'USBSINK_BUF': str(self.buf_sec),
-                    'USBSINK_VOL': str(self.volume_pct)})
+                    'USBSINK_VOL': str(self.volume_pct),
+                    'USBSINK_VOLBOOST': str(get_vol_boost()),
+                    'USBSINK_VERBOSE': str(get_log_level())})
         if self.ctl_path:
             env['USBSINK_CTL'] = self.ctl_path
         if self.pid_path:
@@ -1910,7 +2219,9 @@ class UsbSink(object):
             # 粒度越细，每包越小：8 包 ≈ 8*1000/hz 毫秒
             frames = 8
             nurbs = max(8, min(24, int(hz // 500)))
-            lead = max(20.0, min(60.0, self.buffer_ms * 0.75))
+            # 提前量 = 队列里手里常备多少毫秒的音频。它就是"抗抖动余量"：
+            # 30ms 扛不住"别的 App 突然来抢声卡"这种几百毫秒级的抖动，抬到 60ms。
+            lead = max(30.0, min(90.0, self.buffer_ms * 1.5))
             # 极限档：手工覆盖 URB 数和提前量（set-usb micro 0 那两档会写这两个值）
             try:
                 _u = int(_settings().get('usb_urb_count') or 0)
@@ -1925,6 +2236,18 @@ class UsbSink(object):
             frames = 8
             nurbs = 10
             lead = max(60.0, min(90.0, self.buffer_ms * 1.5))
+        # ---- 队列深度必须 >= 提前量 ----
+        # 在途能装多少 = 每 URB 的毫秒数 × URB 数。以前 8000Hz 档只给 16 个 URB
+        # （16ms），提前量却按 30ms 算 —— 节拍器永远追不上，日志里就是
+        # "提前 -24 ms / 在途 16 / 无空槽 每秒 150 次"：队列常年满、余量为零，
+        # 后台一被限流或者别的程序来抢 CPU 就是一顿。这里按 lead 反推 URB 数。
+        try:
+            ms_per_urb = max(0.05, frames * 1000.0 / float(hz))
+            need = int(lead / ms_per_urb) + 8
+            if nurbs < need:
+                nurbs = min(96, need)
+        except Exception:
+            pass
         env['USBSINK_URB'] = str(nurbs)
         env['USBSINK_FRAMES'] = str(frames)
         env['USBSINK_LEAD'] = '%.1f' % lead
@@ -1978,17 +2301,20 @@ class UsbSink(object):
         if not self.ctl_path:
             self.ctl_path = self._make_fifo()
         if not self.pid_path:
-            d = os.environ.get('TMPDIR') or '/tmp'
+            try:
+                from utils import paths as _paths
+                d = _paths.tmpdir()
+            except Exception:
+                d = os.environ.get('TMPDIR') or '/tmp'
             self.pid_path = os.path.join(d, 'usbsink_%d.pid' % os.getpid())
         if self._log is None:
-            _lp = self.log_path or os.path.join(_ROOT, 'usb_sink.log')
+            _lp = self.log_path or os.path.join(_ROOT, 'logs', 'usb_sink.log')
             try:
                 # 这个文件是按曲追加的，长期用会越长越大；超过 4MB 滚一份 .1
-                if os.path.exists(_lp) and os.path.getsize(_lp) > 4 * 1024 * 1024:
-                    try:
-                        os.replace(_lp, _lp + '.1')
-                    except Exception:
-                        pass
+                # 超过 2MB 就压成 .1.gz（文本日志一般能压到 1/10），
+                # 只保留最近一份：磁盘可控，内容一条不少
+                if os.path.exists(_lp) and os.path.getsize(_lp) > 2 * 1024 * 1024:
+                    pack_log(_lp)
             except Exception:
                 pass
             self._log = open(_lp, 'a', encoding='utf-8', errors='ignore')
@@ -2043,7 +2369,7 @@ class UsbSink(object):
 
     def _sink_log_tail(self, n=4096):
         try:
-            path = self.log_path or os.path.join(_ROOT, 'usb_sink.log')
+            path = self.log_path or os.path.join(_ROOT, 'logs', 'usb_sink.log')
             with open(path, 'r', encoding='utf-8', errors='ignore') as f:
                 try:
                     f.seek(0, os.SEEK_END)
@@ -2111,7 +2437,7 @@ class UsbSink(object):
 
     def tail_log(self, n=6):
         try:
-            with open(self.log_path or os.path.join(_ROOT, 'usb_sink.log'),
+            with open(self.log_path or os.path.join(_ROOT, 'logs', 'usb_sink.log'),
                       'r', encoding='utf-8', errors='ignore') as f:
                 lines = f.read().strip().splitlines()
             return lines[-n:]
@@ -2250,7 +2576,7 @@ class UsbPlayback(object):
         """在 usb_sink.log 里给每首歌写一段分隔头（纯观测，不影响播放）。"""
         try:
             path = (self.sink.log_path if self.sink is not None else None) \
-                or os.path.join(_ROOT, 'usb_sink.log')
+                or os.path.join(_ROOT, 'logs', 'usb_sink.log')
             name = os.path.basename(self.file_path or '')
             with open(path, 'a', encoding='utf-8', errors='ignore') as f:
                 f.write('\n===== %s 起播 | %s | %d Hz / %d bit | ch=%d | 起点 %.1fs =====\n'
@@ -2310,7 +2636,7 @@ class UsbPlayback(object):
         """读 usbsink 日志尾部（UsbPlayback 自己也要用，别再只放在 UsbSink 里）。"""
         try:
             path = (self.sink.log_path if self.sink is not None else None) \
-                or os.path.join(_ROOT, 'usb_sink.log')
+                or os.path.join(_ROOT, 'logs', 'usb_sink.log')
             with open(path, 'r', encoding='utf-8', errors='ignore') as f:
                 try:
                     f.seek(0, os.SEEK_END)
@@ -2438,10 +2764,18 @@ class UsbPlayback(object):
         self.dec = None
 
     def info(self):
+        alt = None
+        try:
+            alt = (_alt_of(self.profile or {}, self.bits) or {}).get('alt')
+        except Exception:
+            alt = None
         return {'rate': self.rate, 'bits': self.bits,
                 'device': self.sink.device, 'file': self.file_path,
                 'volume_mode': self.volume_mode, 'volume': self.volume_pct,
-                'perfect': perfect_enabled()}
+                'perfect': perfect_enabled(), 'alt': alt,
+                # 带上本次会话真正用的拓扑：信息页拿它算链路，
+                # 就不会再去 get_profile()（那个在没有当前设备时会退回兜底档案）
+                'profile': self.profile}
 
 def summary_line():
     """给 info / status 用的一句话输出说明。"""
@@ -2512,7 +2846,7 @@ def disable_usb_session(reason=''):
 def usb_failure_reason():
     return _USB_FAIL['why']
 
-VERSION = '1.3.1'
+VERSION = '1.4.0'
 
 
 def version_line():

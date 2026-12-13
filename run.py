@@ -60,7 +60,24 @@ def main():
     # 确保所有功能模块已加载并注册命令
     import module
 
-    start_playback(target_folders)
+    try:
+        start_playback(target_folders)
+    finally:
+        # 正常/异常退出都要拆掉提示符系统，否则在 REPL 里跑过一次之后，
+        # >>> 后面会一直冒 ♬ >、输入也会被 stdin 读线程抢走
+        try:
+            from core.engine import uninstall_ui
+            uninstall_ui()
+        except Exception:
+            pass
+        # 卸掉异常钩子：不然在 REPL 里跑过一次之后，REPL 的错也会写进项目 errors.log
+        # （一晚上 3.75GB 就是这么来的）
+        try:
+            from utils import diag
+            diag.flush_breakers()      # 把熔断里压着的计数落成"累计 N 次"一行
+            diag.uninstall_hooks()
+        except Exception:
+            pass
 
 if __name__ == "__main__":
     main()

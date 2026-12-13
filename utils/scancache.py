@@ -22,7 +22,7 @@ import json
 import os
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FILE = os.path.join(_ROOT, 'scan_cache.json')
+FILE = os.path.join(_ROOT, 'user_data', 'scan_cache.json')
 
 _DEVICE = {}
 

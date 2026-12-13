@@ -1,7 +1,8 @@
 import os
 import json
 
-PROGRESS_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'progress.json')
+from utils import paths as _paths   # 配置统一放 user_data/
+PROGRESS_FILE = _paths.user('progress.json')
 SCAN_CACHE_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'scan_cache.json')
 
 DEFAULT_SETTINGS = {

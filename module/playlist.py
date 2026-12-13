@@ -2,7 +2,9 @@ import os
 from core.registry import command
 from strings import get_str
 
-@command('ls', 'ls [N] / ls -all : 查看播放列表 (ls -all 查看全部)', aliases=('list', 'll'))
+@command('ls',
+         'ls [N] / ls -nN / ls -all : 查看播放列表（-nN=附近N首，-all=全部）',
+         aliases=('list', 'll'))
 def cmd_ls(ctx, args):
     files = ctx.files
     if not files:
@@ -12,24 +14,30 @@ def cmd_ls(ctx, args):
     total = len(files)
     cur = ctx.index
 
-    # =============== 新增：处理 -all 参数 ===============
+    # =============== 处理 -all / -nN 参数 ===============
     if args and args[0] in ('-all', '--all', '-a'):
         lo = 0
         hi = total
     else:
-        # 原来的逻辑：默认展示当前附近几首
-        if args:
-            try:
-                radius = max(0, int(args[0]))
-            except ValueError:
-                radius = 5
+        # ls -nN / ls -n N ：显示"附近 N 首"（N 是总条数，当前这首尽量居中）
+        want = _near_count(args)
+        if want is not None:
+            n = max(1, min(total, want))
+            lo = max(0, cur - (n - 1) // 2)
+            hi = min(total, lo + n)
+            lo = max(0, hi - n)
         else:
-            radius = 5 if total > 40 else total
+            # 原来的逻辑：ls 10 = 上下各 10 首
+            if args:
+                try:
+                    radius = max(0, int(args[0]))
+                except ValueError:
+                    radius = 5
+            else:
+                radius = 5 if total > 40 else total
 
-        lo = max(0, cur - radius)
-        hi = min(total, cur + radius + 1)
-
-        # ===================================================
+            lo = max(0, cur - radius)
+            hi = min(total, cur + radius + 1)
 
     print()
     print("=" * 55)
@@ -47,7 +55,131 @@ def cmd_ls(ctx, args):
     print()
     return None
 
-# ================= 新增：自定义歌单 =================
+def _near_count(args):
+    """解析 ls -nN / ls -n N，返回 N；不是这种写法返回 None。"""
+    if not args:
+        return None
+    a = args[0]
+    if a.startswith('-n'):
+        tail = a[2:]
+        if tail:
+            try:
+                return int(tail)
+            except ValueError:
+                return None
+        if len(args) > 1:
+            try:
+                return int(args[1])
+            except ValueError:
+                return None
+    return None
+
+
+def _find_targets(ctx, name):
+    """找出 find 要搜的曲目列表：(列表, 当前曲目的下标或 -1, 显示名)。"""
+    if name in ('', '默认', 'default', '当前'):
+        files = list(getattr(ctx, 'default_files', None) or [])
+        if not files or name == '当前':
+            files = list(getattr(ctx, 'files', None) or [])
+            return files, getattr(ctx, 'index', -1), '当前歌单'
+        cur = -1
+        # 默认歌单就是"本机扫到的全量"，当前在放的那首可能在其中
+        fp = getattr(ctx, 'file_path', None)
+        if fp and fp in files:
+            cur = files.index(fp)
+        return files, cur, '默认歌单'
+    return None
+
+
+@command('find',
+         'find <歌单名> <关键字> : 在歌单里搜（不填歌单名就搜当前歌单，纯数字按序号）',
+         aliases=('fd', '搜索'), group='basic')
+def cmd_find(ctx, args):
+    """find [歌单名] <关键字> —— 结果格式和 ls 一样：[序号] 文件名。"""
+    if not args:
+        print("  用法：find [歌单名] <关键字>")
+        print("        find 在银河                搜当前歌单")
+        print("        find 默认 在银河           搜默认（内置）歌单")
+        print("        find my\\ list 15          歌单名带空格用反斜杠转义")
+        print("        find 当前 15               纯数字 = 按序号查那一首")
+        return None
+
+    # 第一个词是不是歌单名？（支持反斜杠转义的空格，dispatch 已经切好了）
+    name = ''
+    keyword = ''
+    if len(args) >= 2:
+        cand = ' '.join([args[0]])
+        if _pl.exists(args[0]) or cand in ('默认', 'default', '当前'):
+            name = args[0]
+            keyword = ' '.join(args[1:])
+    if not keyword:
+        keyword = ' '.join(args)
+        name = ''
+
+    if name and name not in ('默认', 'default', '当前'):
+        files = _pl.get_tracks(name)
+        if not files:
+            print("✘ 歌单「%s」是空的，或者曲目在本机都找不到" % name)
+            return None
+        fp = getattr(ctx, 'file_path', None)
+        cur = files.index(fp) if fp in files else -1
+        label = name
+    else:
+        got = _find_targets(ctx, name)
+        if got is None:
+            files = list(getattr(ctx, 'files', None) or [])
+            cur = getattr(ctx, 'index', -1)
+            label = '当前歌单'
+        else:
+            files, cur, label = got
+        if not files:
+            print(get_str("empty_playlist"))
+            return None
+
+    kw = keyword.strip()
+    if not kw:
+        print("  要给个关键字，例如：find 在银河")
+        print("  只想看整张歌单的话用 ls -all，或先 pl <歌单名> 切过去再看")
+        return None
+
+    hits = []
+    if kw.isdigit():
+        i = int(kw) - 1
+        if 0 <= i < len(files):
+            hits = [i]
+    else:
+        low = kw.casefold()
+        for i, f in enumerate(files):
+            if low in os.path.basename(f).casefold():
+                hits.append(i)
+
+    print()
+    print("=" * 55)
+    if hits:
+        print("🔍 在「%s」里搜到 %d 条（共 %d 首）: %s"
+              % (label, len(hits), len(files), kw))
+    else:
+        print("🔍 在「%s」里没搜到: %s（共 %d 首）" % (label, kw, len(files)))
+    print("=" * 55)
+    if not hits:
+        print("  换个关键字试试；纯数字会按序号查那一首")
+        print("=" * 55)
+        print()
+        return None
+
+    limit = 50
+    for i in hits[:limit]:
+        marker = NOW_MARK if i == cur else BLANK_MARK
+        print(f" {marker}[{i + 1:>3}] {os.path.basename(files[i])}")
+    if len(hits) > limit:
+        print("   … 还有 %d 条没显示（关键字再精确一点）" % (len(hits) - limit))
+    print("=" * 55)
+    print("  提示：序号可以直接用 switch -n<序号> 跳转")
+    print()
+    return None
+
+
+# ================= 新增：自定义歌单 ================
 import re as _re
 from utils import playlists as _pl
 
@@ -308,6 +440,21 @@ def cmd_playlist(ctx, args):
         for name in _pl.names():
             mark = "▶" if current == name else " "
             print(f" {mark} {name}  ({len(data[name].get('tracks', []))} 首)")
+        others = _pl.other_devices() if _pl.show_other_default() else []
+        if others:
+            print("-" * 55)
+            print(" 其他设备上的歌单（和本机完全隔离，可以同名共存）:")
+            _groups = _pl.load_all(include_others=True)
+            for i, (key, n_pl, n_tr, ratio) in enumerate(others, 1):
+                print("   [%d] %s  —— %d 个歌单 / %d 首（原路径存在 %d%%）"
+                      % (i, key.split('::')[-1], n_pl, n_tr, int(ratio * 100)))
+                for nm in sorted((_groups.get(key) or {}).keys())[:6]:
+                    cnt = len((_groups.get(key) or {})[nm].get('tracks') or [])
+                    print("        · %s (%d 首)" % (nm, cnt))
+                if n_pl > 6:
+                    print("        … 还有 %d 个" % (n_pl - 6))
+            print("   直接播那台某一份：pl play 1:歌单名   （路径会按文件名找回）")
+            print("   复制到本机      ：pl import 1 [歌单名] （同名的不会覆盖）")
         print("=" * 55)
         print(get_str("pl_help_hint"))
         print()
@@ -339,7 +486,7 @@ def cmd_playlist(ctx, args):
 
     known = {'help', 'h', '?', 'show', 'new', 'create', 'del', 'delete',
              'rmlist', 'rename', 'add', 'a', 'rm', 'remove', 'play', 'load',
-             'mv', 'move'}
+             'mv', 'move', 'import', '导入', 'other', '隔离', '其他设备'}
     if sub not in known:
         # pl <歌单名> 直接切换
         if sub in ('默认', 'default'):
@@ -379,7 +526,10 @@ def cmd_playlist(ctx, args):
   pl mv <名字> -n5 1       把歌单第 5 首移到第 1 位（负数从末尾数，-1=最后一首）
   pl mv <名字> -n5 up|down 上移 / 下移，默认 1 位，可跟次数（up3）
   pl mv <名字> -n5 top|bottom  直接置顶 / 放到末尾
+  pl import [序号] [名字]  把"其他设备"的歌单导入到本机（自动跳过找不到的曲目）
   pl <名字>                切换到该歌单（等同 pl play <名字>）
+      · 歌单按设备分组（和扫描缓存一样），换设备/换存储卡后不会一进去就报
+        "文件找不到"；切换前会检查曲目在不在，全丢会直接告诉你原因
   pl 默认                  切回内置的默认歌单
   pl play <名字>           用这个歌单作为当前播放列表
 
@@ -552,21 +702,112 @@ def cmd_playlist(ctx, args):
                       file=os.path.basename(item)))
         return ('pl_reordered', real)
 
+    if sub in ('other', '隔离', '其他设备'):
+        val = (args[1].strip().lower() if len(args) > 1 else '')
+        if val in ('on', '开', 'show'):
+            _pl.show_other_default(True)
+            print("✔ 列表里会显示「其他设备的歌单」（只读，不会影响本机数据）")
+            return None
+        if val in ('off', '关', 'hide'):
+            _pl.show_other_default(False)
+            print("✔ 已隐藏「其他设备的歌单」：列表里只看得到本机的")
+            print("  数据仍然隔离保存在同一个文件里，想看时 pl other on")
+            return None
+        cur = '显示' if _pl.show_other_default() else '隐藏'
+        print("  其他设备的歌单：%s" % cur)
+        print("  用法：pl other off（隐藏，只看本机）/ pl other on（显示，只读）")
+        return None
+
+    if sub in ('import', '导入'):
+        others = _pl.other_devices()
+        if not others:
+            print("  没有其他设备的歌单（当前文件里只有本机这一组）")
+            return None
+        if not _pl.show_other_default():
+            print("  （提示：你关掉了「显示其他设备」，但导入功能不受影响）")
+        if not rest:
+            print("  可导入的设备：")
+            for i, (key, n_pl, n_tr, ratio) in enumerate(others, 1):
+                print("   %d) %-34s %d 个歌单 / %d 首（本机存在 %d%%）"
+                      % (i, key[:34], n_pl, n_tr, int(ratio * 100)))
+            print("  用法：pl import 1        （把第 1 台设备的歌单全部导入）")
+            print("        pl import 1 名字   （只导入其中一个）")
+            return None
+        try:
+            idx = int(rest[0]) - 1
+        except ValueError:
+            print("✘ 第一个参数要写序号，例如 pl import 1")
+            return None
+        if not (0 <= idx < len(others)):
+            print("✘ 序号超范围（一共 %d 个）" % len(others))
+            return None
+        key = others[idx][0]
+        only = rest[1] if len(rest) > 1 else None
+        print("  正在按文件名匹配本机曲目…（首次会扫一遍音乐目录，稍等）")
+        n, moved, missing, conflicts = _pl.import_from(key, only)
+        if n:
+            print("✔ 已导入 %d 个歌单到本机" % n)
+            if moved:
+                print("  其中 %d 首：原路径不存在，按文件名找回了" % moved)
+            if missing:
+                print("  还有 %d 首在本机确实找不到，已跳过" % missing)
+            print("  用 pl 看看列表")
+        if conflicts:
+            print("  ⚠️ 这些歌单本机已经有同名的一份，没有覆盖（两台可以同名共存）：")
+            for nm in conflicts:
+                print("     · %s" % nm)
+            print("     想直接听那台的那份：pl play %d:%s" % (idx + 1, conflicts[0]))
+        else:
+            print("  没有可导入的内容（源歌单是空的？）")
+        return None
+
     if sub in ('play', 'load'):
         if not rest:
             print(get_str("pl_need_name"))
             return None
-        real = _pl.find_existing(rest[0])
+        _want = ' '.join(rest).strip()      # 歌单名里可以有空格
+        # 形式：pl play 1:歌单名 —— 直接播"第 1 台设备"上的那一份（两台可同名）
+        if ':' in _want:
+            _idx_s, _, _nm = _want.partition(':')
+            if _idx_s.isdigit():
+                others = _pl.other_devices()
+                _i = int(_idx_s) - 1
+                if not (0 <= _i < len(others)):
+                    print("✘ 设备序号超范围（一共 %d 台）" % len(others))
+                    return None
+                _key = others[_i][0]
+                _real = _pl.find_existing(_nm, _key)
+                if not _real:
+                    print("✘ 第 %d 台设备上没有歌单「%s」" % (_i + 1, _nm))
+                    return None
+                _tracks = _pl.get_tracks(_real, device_key=_key)
+                if not _tracks:
+                    print("✘ 「%s」在那台设备上的曲目在本机一个都找不到" % _real)
+                    return None
+                print("  正在按文件名把「%s」的曲目对回本机…" % _real)
+                print("  （%d 首可用；设备：%s）" % (len(_tracks), _key.split('::')[-1]))
+                return ('play_tracks', _tracks, '%s@%d' % (_real, _i + 1))
+        real = _pl.find_existing(_want)
         if not real:
-            hint = _pl.similar(rest[0])
+            hint = _pl.similar(_want)
             if hint:
-                print(get_str("pl_not_found_hint", name=rest[0], hint=hint))
+                print(get_str("pl_not_found_hint", name=_want, hint=hint))
             else:
-                print(get_str("pl_not_found", name=rest[0]))
+                print(get_str("pl_not_found", name=_want))
             return None
-        if not _pl.get_tracks(real):
-            print(get_str("pl_empty", name=real))
+        alive, total = _pl.missing_count(real)
+        if alive == 0:
+            if total:
+                print("⚠️ 歌单「%s」里的 %d 首曲目在当前设备上都找不到。" % (real, total))
+                print("   多半是从别的设备/别的存储卡路径迁移过来的（路径对不上）。")
+                print("   可以：pl show %s 看看原始路径；或者 pl import 从其他设备那份里导入一份。"
+                      % real)
+            else:
+                print(get_str("pl_empty", name=real))
             return None
+        if alive < total:
+            print("  （歌单「%s」里有 %d/%d 首在当前设备找不到，已自动跳过）"
+                  % (real, total - alive, total))
         return ('play_playlist', real)
 
     print(get_str("pl_unknown_sub", sub=sub))

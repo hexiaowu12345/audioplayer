@@ -56,14 +56,39 @@ def platform_matrix():
 
     try:
         import json
-        with open(os.path.join(os.path.dirname(os.path.dirname(__file__)),
-                              'progress.json'), 'r', encoding='utf-8') as f:
+        from utils import paths as _paths
+        with open(_paths.user('progress.json'), 'r', encoding='utf-8') as f:
             d = json.load(f)
         st = d.get('settings') or {}
         rows.append(_line('progress.json', 'OK',
                           'settings=%d 项，进度=%s' % (len(st), '有' if d.get('file') else '无')))
     except Exception as exc:
         rows.append(_line('progress.json', 'WARN', '读不到：%s（会自动新建）' % exc))
+
+    # 临时目录（Windows 上没有 /tmp，得靠 tempfile）
+    try:
+        from utils import paths as _paths
+        d = _paths.tmpdir()
+        rows.append(_line('临时目录', 'OK' if os.path.isdir(d) else 'WARN', d))
+    except Exception as exc:
+        rows.append(_line('临时目录', 'WARN', repr(exc)))
+
+    # 控制台编码（Windows GBK 下打印 emoji 会炸，启动时会切成 UTF-8）
+    try:
+        enc = getattr(sys.stdout, 'encoding', '') or '?'
+        rows.append(_line('控制台编码', 'OK', enc
+                          + ('（Windows 已切成 utf-8）' if sys.platform == 'win32' else '')))
+    except Exception:
+        pass
+
+    # 歌单按设备分组（换设备/换卡不会串）
+    try:
+        from utils import playlists as _pl
+        rows.append(_line('歌单分组', 'OK', '%s（本机 %d 个歌单，其他设备 %d 台）'
+                          % (_pl.current_key().split('::')[-1],
+                             len(_pl.names()), len(_pl.other_devices()))))
+    except Exception as exc:
+        rows.append(_line('歌单分组', 'WARN', repr(exc)))
     return rows
 
 

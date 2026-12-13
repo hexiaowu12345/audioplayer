@@ -6,6 +6,7 @@ def cmd_quit(ctx, args):
 
 # ================= 新增：重新扫描媒体库 =================
 import os
+import shutil
 
 _SCAN_FLAG_RECURSIVE = ('-r', '--recursive', '递归')
 _SCAN_FLAG_FLAT = ('-n', '--no-recursive', '--flat', '非递归')
@@ -217,17 +218,64 @@ def cmd_usb_use(ctx, args):
     return None
 
 # ================= 新增：输出通道（AudioTrack / 系统默认） =================
-@command('audio', 'audio [on|off]  : 输出通道：AudioTrack 直通(默认) / 系统默认',
+@command('audio',
+         'audio [system|audiotrack|usb] : 输出通道（三者互斥）；ao/buffer/perf/resample/rate 仍可用',
          aliases=('输出', 'audiotrack'), group='set')
 def cmd_audio(ctx, args):
     from utils import output
     from utils import usbdac
 
+    from utils import route as _route
+
     sub = (args[0].strip().lower() if args else '')
-    if sub in ('on', 'aaudio', 'audiotrack', '开'):
+    # ---- 三种输出通道（互斥，统一存在 settings.output_route）----
+    if sub in ('system', '系统', 'default', '0'):
+        ok, msg = _route.set_route(_route.ROUTE_SYSTEM, ctx)
+        print(("✔ " if ok else "✘ ") + msg)
+        return None
+    if sub in ('usb', '独占', '3'):
+        ok, msg = _route.set_route(_route.ROUTE_USB, ctx)
+        print(("✔ " if ok else "✘ ") + msg)
+        return None
+    if sub in ('on', 'aaudio', 'audiotrack', '开', '1', '2'):
+        ok, msg = _route.set_route(_route.ROUTE_AUDIOTRACK, ctx)
+        if not ok:
+            print("✘ " + msg)
+            return None
         output.set_mode(output.MODE_AUDIOTRACK)
-    elif sub in ('off', 'auto', '系统', '关'):
-        output.set_mode(output.MODE_AUTO)
+        print("✔ " + msg)      # msg 里可能带"USB 独占已彻底收干净"的细节
+        return None
+    if sub in ('off', 'auto', '关'):
+        ok, msg = _route.set_route(_route.ROUTE_SYSTEM, ctx)
+        print(("✔ " if ok else "✘ ") + msg)
+        return None
+    if sub in ('', '状态'):
+        d = _route.describe()
+        print()
+        print("=" * 58)
+        print("🔀 输出通道（三者互斥）")
+        print("=" * 58)
+        for key in (_route.ROUTE_SYSTEM, _route.ROUTE_AUDIOTRACK, _route.ROUTE_USB):
+            mark = '▶' if key == d['want'] else ' '
+            avail = '' if key in d['available'] else '   （本平台没有）'
+            note = ''
+            if key == _route.ROUTE_USB:
+                note = '　需要 usb on 授权'
+            elif key == _route.ROUTE_AUDIOTRACK:
+                note = '　Android 专有（低处理参数）'
+            print(" %s %-26s %s%s" % (mark, _route.LABELS[key], key, avail))
+            if note:
+                print("       %s" % note.strip())
+        print("-" * 58)
+        print("  实际生效 : %s%s" % (_route.LABELS[d['effective']],
+                                    ('（' + d['why'] + '）') if d['why'] else ''))
+        print("  平台     : %s" % d['platform'])
+        print("-" * 58)
+        print("  切换：audio system | audio audiotrack | audio usb")
+        print("  另：audio ao / buffer / perf / resample / rate 仍可用")
+        print("=" * 58)
+        print()
+        return None
     elif sub in ('buffer', '缓冲'):
         cur = output.get_audio_buffer()
         val = (args[1].strip().lower() if len(args) > 1 else '')
@@ -296,7 +344,7 @@ def cmd_audio(ctx, args):
             print("  ✘ 超出范围（1~99）。100% 会撞到奈奎斯特，所以封顶 99")
             return None
         v = usbdac.set_resample_cutoff(pct)
-        print("✔ 重采样截止比率 = %d%%（存进 progress.json 全局设置）" % v)
+        print("✔ 重采样截止比率 = %d%%（存进 user_data/progress.json）" % v)
         print("  只在需要重采样时生效：重采样器 soxr，截止 %d%% 会再加一级低通" % v)
         return None
 
@@ -335,6 +383,189 @@ def cmd_audio(ctx, args):
 
 
 # ================= 新增：极致完美输出 / 音量（与 usb 同级，group=set） =================
+@command('volkeys',
+         'volkeys        : 音量键桥（volkeys | on/off | notify on/off | boost 10）',
+         group='set')
+def cmd_volkeys(ctx, args):
+    """A+B 混合音量：A=轮询系统音量（音量键），B=通知栏按钮。"""
+    from utils import volkeys, usbdac
+
+    sub = (args[0].strip().lower() if args else '')
+
+    if sub in ('on', '开'):
+        volkeys.set_pref('poll', True)
+        _restart_bridge(ctx)
+        print("✔ 已开启音量键桥：按音量键会同步到播放器音量（延迟约 0.4~1.0 秒）")
+        return None
+    if sub in ('off', '关'):
+        volkeys.set_pref('poll', False)
+        volkeys.set_pref('notify', False)
+        _stop_bridge(ctx)
+        print("✔ 已关闭音量键桥（vol 命令照常可用）")
+        return None
+    if sub in ('notify', '通知'):
+        val = (args[1].strip().lower() if len(args) > 1 else '')
+        if val in ('on', '开'):
+            volkeys.set_pref('notify', True)
+            _restart_bridge(ctx)
+            print("✔ 已在通知栏挂出音量按钮（-2% / +2% / 静音，常驻）")
+            print("  点一下立刻生效，锁屏/别的 App 前台也能按")
+            return None
+        if val in ('off', '关'):
+            volkeys.set_pref('notify', False)
+            _restart_bridge(ctx)
+            print("✔ 已撤掉通知栏音量按钮")
+            return None
+        cur = '开' if volkeys.get_prefs().get('notify') else '关'
+        print("  通知栏音量按钮：%s" % cur)
+        print("  用法：volkeys notify on | volkeys notify off")
+        return None
+    if sub in ('nls', '通知使用权页', 'authorize'):
+        from utils import volkeys as _vk
+        print("  Termux:API 需要「通知使用权」才能让播放器读通知列表")
+        print("  （它和\"允许通知\"是两个不同权限；不开的话每次读列表都会让 API 弹一条错误通知）")
+        print("  3 秒后自动打开设置页，进去把 Termux:API 打开就行…")
+        ok = _vk.open_notification_access(print, delay=3.0)
+        if not ok:
+            print("  ✘ 自动打开失败，请手动：设置 → 通知使用权/特殊应用权限 → Termux:API → 允许")
+        else:
+            print("  ✔ 已请求打开设置页；开好后 volkeys notify on 恢复精确自检")
+        return None
+
+    if sub in ('notifyvol', '通知音量', 'volbtn'):
+        val = (args[1].strip().lower() if len(args) > 1 else '')
+        if val in ('on', '开'):
+            volkeys.set_pref('notify_vol', True)
+            _restart_bridge(ctx)
+            print("✔ 通知里会显示「音量 -2% / +2%」那一页（仅独占输出时出现）")
+            return None
+        if val in ('off', '关'):
+            volkeys.set_pref('notify_vol', False)
+            _restart_bridge(ctx)
+            print("✔ 已关闭通知里的音量按钮（其余按钮不受影响）")
+            return None
+        cur = '开' if volkeys.get_prefs().get('notify_vol') else '关'
+        print("  通知音量按钮：%s" % cur)
+        print("  用法：volkeys notifyvol on | volkeys notifyvol off")
+        return None
+
+    if sub in ('access', '通知权限', 'nlsperm'):
+        val = (args[1].strip().lower() if len(args) > 1 else '')
+        if val in ('on', '开'):
+            volkeys.set_pref('notify_access', True)
+            _restart_bridge(ctx)
+            print("✔ 允许使用「通知使用权」相关接口（读取通知列表 / 精确自检）")
+            print("  没授权时可能会看到一条 Termux:API 的错误通知")
+            return None
+        if val in ('off', '关'):
+            volkeys.set_pref('notify_access', False)
+            _restart_bridge(ctx)
+            print("✔ 已关闭「通知使用权」相关接口：")
+            print("  · 不再调用 termux-notification-list（未授权时也就不会弹 API 错误通知）")
+            print("  · 通知常驻改为每 5 分钟盲补发一次")
+            return None
+        cur = '开' if volkeys.get_prefs().get('notify_access') else '关'
+        print("  使用通知权限：%s" % cur)
+        print("  用法：volkeys access on | volkeys access off")
+        print("  关掉之后完全不碰需要\"通知使用权\"的接口，未授权也不会报错")
+        return None
+
+    if sub in ('pin', '常驻'):
+        val = (args[1].strip().lower() if len(args) > 1 else '')
+        if val in ('on', '开'):
+            volkeys.set_pref('pin', True)
+            _restart_bridge(ctx)
+            print("✔ 通知常驻已开：暂停久了通知也不会被系统清掉（每 60 秒自检一次，没了就补发）")
+            print("  通知优先级同时从 low 提到 default —— low 的常驻通知更容易被 ROM 清理")
+            return None
+        if val in ('off', '关'):
+            volkeys.set_pref('pin', False)
+            _restart_bridge(ctx)
+            print("✔ 通知常驻已关（被系统清掉就清掉了，下次有操作才重新出现）")
+            return None
+        cur = '开' if volkeys.get_prefs().get('pin') else '关'
+        print("  通知常驻：%s" % cur)
+        print("  用法：volkeys pin on | volkeys pin off")
+        return None
+
+    if sub in ('boost', '补偿'):
+        val = (args[1].strip() if len(args) > 1 else '')
+        if not val:
+            print("  硬件音量响度补偿：+%d%%" % usbdac.get_vol_boost())
+            print("  用法：volkeys boost 10   （0~40，0 = 关闭补偿）")
+            print("  只影响硬件音量下发的百分比；软件音量和系统输出不受影响；下一首生效")
+            return None
+        try:
+            v = int(float(val))
+        except ValueError:
+            print("✘ 要写数字，例如 volkeys boost 10")
+            return None
+        v = usbdac.set_vol_boost(v)
+        print("✔ 硬件音量响度补偿 = +%d%%（下一首生效）" % v)
+        try:
+            _pct = usbdac.volume_percent()
+            if getattr(ctx, 'player', None) is not None \
+                    and getattr(ctx.player, 'usb', None) is not None:
+                ctx.player.set_volume(_pct)
+                print("  已按新补偿实时重发一次：%d%%" % _pct)
+        except Exception:
+            pass
+        return None
+
+    prefs = volkeys.get_prefs()
+    print()
+    print("=" * 58)
+    print("🎚 音量键桥（A+B 混合）")
+    print("=" * 58)
+    print("  轮询系统音量 : %s（按音量键 → 播放器，延迟 0.4~1.0s）"
+          % ('开' if prefs.get('poll') else '关'))
+    print("  通知栏按钮   : %s（-2%% / +2%% / 静音，点了立刻生效）"
+          % ('开' if prefs.get('notify') else '关'))
+    print("  通知常驻     : %s（暂停久了被系统清理会自动补发）"
+          % ('开' if prefs.get('pin') else '关'))
+    print("  通知音量按钮 : %s（通知里那一页 音量-2%%/+2%%，仅独占时出现）"
+          % ('开' if prefs.get('notify_vol', True) else '关'))
+    print("  通知使用权接口: %s（关掉就不读通知列表，未授权也不会报错）"
+          % ('开' if prefs.get('notify_access', True) else '关'))
+    print("  响度补偿     : +%d%%（只作用于硬件音量）" % usbdac.get_vol_boost())
+    br = getattr(ctx, 'volbridge', None)
+    print("  运行状态     : %s" % (br.status_line() if br is not None else '未启动'))
+    print("-" * 58)
+    print("  volkeys on / off          开关轮询（音量键）")
+    print("  volkeys notify on / off   开关通知栏按钮")
+    print("  volkeys notifyvol on/off 通知里的音量按钮开关")
+    print("  volkeys access on/off    是否使用「通知使用权」接口（关=不读通知列表）")
+    print("  volkeys nls              引导打开「通知使用权」（Termux:API 读通知列表需要）")
+    print("  volkeys pin on / off      通知常驻（暂停久了也不会消失）")
+    print("  volkeys boost 10          硬件音量响度补偿（0~40）")
+    print("=" * 58)
+    print()
+    return None
+
+
+def _stop_bridge(ctx):
+    try:
+        if getattr(ctx, 'volbridge', None) is not None:
+            ctx.volbridge.stop()
+            ctx.volbridge = None
+        # 桥停了 => 音量重新由播放器自己（mpv）管
+        if getattr(ctx, 'player', None) is not None:
+            ctx.player._bridge_active = False
+            ctx.player._external_volume = False
+    except Exception:
+        pass
+
+
+def _restart_bridge(ctx):
+    """改完开关立刻生效，不用重开播放器。"""
+    _stop_bridge(ctx)
+    try:
+        from core.engine import _start_volbridge
+        ctx.volbridge = _start_volbridge(ctx)
+    except Exception:
+        ctx.volbridge = None
+
+
 @command('perfect', 'perfect (pure)  : 极致完美输出：位深按设备能力顶格，采样率优先跟随源（再输一次关闭）',
          aliases=('pure', 'hifi', '极致'), group='set')
 def cmd_perfect(ctx, args):
@@ -361,7 +592,7 @@ def cmd_perfect(ctx, args):
         print()
         return None
     if new:
-        print("💎 极致完美输出：已开启（已存入 progress.json，下次启动仍然有效）")
+        print("💎 极致完美输出：已开启（已存入 user_data/dac_profiles.json，下次启动仍然有效）")
         print("-" * 55)
         print("  采样率   : 强制用音频文件自己的采样率，绝不重采样")
         print("  比特率   : 跟着源文件走，不压缩、不重编码")
@@ -497,10 +728,31 @@ def cmd_vol(ctx, args):
     else:
         ctl = '软件音量（mpv 实时音量 / USB 独占时走 ffmpeg float 增益）'
     print(f"   控制方式：{ctl}")
+    try:
+        _boost = usbdac.get_vol_boost()
+        if _boost and eff == 'hw':
+            print("   响度补偿：+%d%%（硬件音量下发时整体抬高，volkeys boost 可调）" % _boost)
+    except Exception:
+        pass
+    try:
+        br = getattr(ctx, 'volbridge', None)
+        if br is not None:
+            print("   音量键   : %s" % br.status_line())
+    except Exception:
+        pass
     if mode == 'hw' and eff == 'sw':
         print("   说明：偏好仍是硬件音量，但现在用不上 —— 已经自动按软件音量调，")
         print("         插上小尾巴并 usb on 之后会自动回到硬件音量。")
     if changed:
+        # 主动改音量：同步给系统（OSD 数值对得上），并让桥把"当前音量"更新过来
+        try:
+            br = getattr(ctx, 'volbridge', None)
+            if br is not None:
+                br.write_system(pct)
+                br.note_applied(pct)      # ← 不同步这里，通知会一直显示旧值，
+                                          #   按一下通知按钮就会先跳回旧值再加减
+        except Exception:
+            pass
         if applied:
             print("   已实时生效 ✔")
         else:
@@ -516,7 +768,7 @@ def cmd_vol(ctx, args):
 import sys
 
 
-@command('log', 'log            : 日志采集（log | log start | log stop | log usb 60）', group='sys')
+@command('log', 'log            : 日志采集（log | log start | log stop | log usb 60 | log clean）', group='sys')
 def cmd_log(ctx, args):
     """现场采集：start 开始记录，复现问题后 stop，再用 report 打包上传。"""
     from utils import diag
@@ -542,11 +794,122 @@ def cmd_log(ctx, args):
             print("  当前没有在采集")
         return None
 
+    if sub in ('archive', '归档', '摘要'):
+        from utils import logarch
+        val = (args[1].strip().lower() if len(args) > 1 else '')
+        if val in ('now', '立即', 'run'):
+            ok, note, details = logarch.archive_once(force=True)
+            print("✔ %s" % note)
+            for name, r in details:
+                if isinstance(r, dict):
+                    print("  %-22s 归档 %d 行 / 丢弃正常 %d 行 / 摘要 %d 条 / 保留 %d 行"
+                          % (name, r.get('archived', 0), r.get('dropped', 0),
+                             r.get('digest', 0), r.get('kept', 0)))
+                else:
+                    print("  %-22s %s" % (name, r))
+            return None
+        if val in ('days', '天数') and len(args) > 2:
+            d = logarch.set_keep_days(args[2])
+            print("✔ 保留天数 = %d 天（更早的日志会被整理成摘要）" % d)
+            return None
+        info = logarch.summary()
+        st = info['state']
+        print()
+        print("=" * 60)
+        print("🗂 日志归档（超过 %d 天的日志 → 每日摘要）" % info['keep_days'])
+        print("=" * 60)
+        print("  目录     : %s" % info['dir'])
+        print("  上次整理 : 第 %s 天（%s）"
+              % (st.get('last_run_day', '-'), st.get('updated', '-')))
+        if info['files']:
+            print("  摘要文件 :")
+            for name, size in info['files']:
+                print("    %-28s %.1f KB" % (name, size / 1024.0))
+        else:
+            print("  摘要文件 : 还没有")
+        print("-" * 60)
+        print("  规则：只留事件（警告/恢复/自愈/错误…）+ 起止时间 + 次数；")
+        print("        正常心跳直接丢弃；被整理的行从原文件里删掉")
+        print("  sys-log archive now      立刻整理一次")
+        print("  sys-log archive days 5   改成保留 5 天")
+        print("=" * 60)
+        print()
+        return None
+
+    if sub in ('clean', '清理', '清除'):
+        # 日志清理：删过期文件 / 全部清空 / 只清摘要归档 / 只预览
+        # 逻辑全在 utils/logclean.py（跨平台，Windows 占用就退化成清空内容）
+        from utils import logclean
+        everything = False
+        archive_only = False
+        dry = False
+        days = None
+        for word in args[1:]:
+            w = word.strip().lower()
+            if w in ('all', '-a', '全部', '清空', '*'):
+                everything = True
+            elif w in ('archive', '归档', '摘要'):
+                archive_only = True
+            elif w in ('dry', '-n', '--dry-run', 'dryrun', '预览', 'test'):
+                dry = True
+            elif w.isdigit():
+                days = max(1, min(365, int(w)))
+            elif w:
+                print("用法：log clean | log clean 7 | log clean all | "
+                      "log clean archive | log clean dry")
+                return None
+        rep = logclean.clean(everything=everything, archive_only=archive_only,
+                             days=days, dry=dry)
+        logclean.print_report(rep)
+        return None
+
+    if sub in ('sink', '外设日志', '压缩'):
+        from utils import usbdac as _u
+        _lp = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           'logs', 'usb_sink.log')
+        val = (args[1].strip().lower() if len(args) > 1 else '')
+        if val in ('pack', '压缩', 'gz'):
+            ok = _u.pack_log(_lp)
+            gz = _lp + '.1.gz'
+            print("✔ 已压缩" if ok else "  当前日志是空的，不用压缩")
+            if ok and os.path.exists(gz):
+                print("  %s（%.0f KB）" % (gz, os.path.getsize(gz) / 1024.0))
+            return None
+        if val in ('0', '1', '2'):
+            lv = _u.set_log_level(int(val))
+            desc = {0: '只在异常/恢复时写（最安静，适合挂机）',
+                    1: '默认：健康时 5 秒一行，异常时每秒（推荐）',
+                    2: '调试：每秒都写（旧行为，费空间）'}[lv]
+            print("✔ usb_sink.log 详细级别 = %d（%s）" % (lv, desc))
+            print("  下一首生效")
+            return None
+        size = os.path.getsize(_lp) if os.path.exists(_lp) else 0
+        gz = _lp + '.1.gz'
+        gzsize = os.path.getsize(gz) if os.path.exists(gz) else 0
+        lv = _u.get_log_level()
+        print()
+        print("=" * 55)
+        print("🗜 usb_sink.log（独占输出日志）")
+        print("=" * 55)
+        print("  当前大小 : %.0f KB" % (size / 1024.0))
+        print("  压缩存档 : %s" % (("%.0f KB（%s）" % (gzsize / 1024.0, os.path.basename(gz)))
+                                   if gzsize else '无'))
+        print("  详细级别 : %d（%s）" % (lv, {0: '只记异常', 1: '健康 5 秒一行',
+                                             2: '每秒全量'}.get(lv, '')))
+        print("-" * 55)
+        print("  sys-log sink 0|1|2   改详细级别（下一首生效）")
+        print("  sys-log sink pack    立刻把当前日志压成 .1.gz")
+        print("  说明：超过 2MB 会自动压缩滚动（文本压缩率一般 8~15 倍），")
+        print("        只保留最近一份存档，内容一条不少")
+        print("=" * 55)
+        print()
+        return None
+
     if sub in ('usb', '独占'):
         # usb_sink.log 一直是"每首歌一段"的追加日志，没被取消
         import os as _os
         root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
-        path = _os.path.join(root, 'usb_sink.log')
+        path = _os.path.join(root, 'logs', 'usb_sink.log')
         n = 40
         if len(args) > 1:
             try:
@@ -561,6 +924,57 @@ def cmd_log(ctx, args):
                     print("  " + line.rstrip())
         except Exception as exc:
             print("  ✘ 读取失败：%s" % exc)
+        return None
+
+    if sub in ('breaker', '熔断'):
+        from utils import logguard
+        val = (args[1].strip().lower() if len(args) > 1 else '')
+        if val in ('off', '0', '关'):
+            logguard.set_policy(window=0)
+            print("✔ 日志熔断已关闭（同一内容重复也会照写，慎用）")
+            return None
+        if val in ('on', '开'):
+            logguard.set_policy(window=60, burst=3)
+            print("✔ 日志熔断 = 开（窗口 60 秒，允许连写 3 次）")
+            return None
+        if val:
+            try:
+                sec = float(val)
+            except ValueError:
+                print("✘ 用法：log breaker 30 / log breaker off / log breaker 60 5")
+                return None
+            burst = None
+            if len(args) > 2:
+                try:
+                    burst = int(args[2])
+                except ValueError:
+                    burst = None
+            patch = logguard.set_policy(window=sec, burst=burst)
+            print("✔ 日志熔断窗口 = %.0f 秒%s"
+                  % (patch.get('log_breaker_window', sec),
+                     ('，允许连写 %d 次' % patch['log_breaker_burst'])
+                     if 'log_breaker_burst' in patch else ''))
+            return None
+        print()
+        print("=" * 55)
+        print("🔌 日志熔断（同一内容在窗口内重复就不再写盘）")
+        print("=" * 55)
+        for _n in ('errors', 'events', 'engine'):
+            logguard.get(_n)          # 先把三个通道建出来，否则面板是空的
+        print("  当前策略：窗口 %.0f 秒 / 允许连写 %d 次"
+              % (logguard.default_window(), logguard.default_burst()))
+        for st in logguard.all_stats():
+            print("  %-7s 窗口 %3.0fs  允许 %3d 次  压掉 %d 条 / 熔断 %d 组"
+                  % (st['name'], st['window'], st['burst'],
+                     st['suppressed'], st['muted_groups']))
+            for desc, total, muted in logguard.get(st['name']).top(2):
+                if total > st['burst'] or muted:
+                    print("           刷得最凶：%s → 累计 %d 次" % (desc, total))
+        print("-" * 55)
+        print("  第一次出现一定写；内容变了也一定写；熔断结束后补一行汇总")
+        print("  调整：log breaker 30   /   log breaker 60 5   /   log breaker off")
+        print("=" * 55)
+        print()
         return None
 
     if sub in ('open', 'dir', '目录'):
@@ -589,6 +1003,7 @@ def cmd_log(ctx, args):
     print("  log start   开始采集（复现问题前打开）")
     print("  log stop    结束采集")
     print("  log usb 60  看 usb_sink.log 最近 60 行（每首歌一段，长期保留）")
+    print("  log clean   清理过期日志（log clean all 全清 / log clean dry 只预览）")
     print("  report      打包成 zip（含摘要/时间线/错误/配置，自动脱敏）")
     print("=" * 55)
     print()
@@ -667,7 +1082,7 @@ def cmd_cache(ctx, args):
         info = scancache.info(roots)
         dev = info['device']
         print()
-        print("📦 扫描缓存（scan_cache.json）")
+        print("📦 扫描缓存（user_data/scan_cache.json）")
         print("=" * 62)
         print("  本机 : %s %s %s（fingerprint %s）"
               % (dev.get('platform'), dev.get('manufacturer'),
@@ -743,7 +1158,15 @@ def cmd_usb(ctx, args):
         print("=" * 62)
         print("🎧 USB 独占输出")
         print("=" * 62)
-        print("  状态   : %s" % ('已开启' if usbdac.load_config().get('enabled') else '未开启'))
+        _en = usbdac.load_config().get('enabled')
+        _armed = usbdac.usb_armed()
+        if _en and _armed:
+            _stx = '已开启（本次运行已授权，播放时真独占）'
+        elif _en:
+            _stx = '设置已保存，但本次运行还没开启 —— 输入 usb on 手动开启'
+        else:
+            _stx = '未开启'
+        print("  状态   : %s" % _stx)
         try:
             from utils import exclusive as _ex
             _bk = _ex.detect_backend()
@@ -775,6 +1198,10 @@ def cmd_usb(ctx, args):
                                       ('锁定 %d Hz' % cur_rate) if cur_rate else '跟随音源'))
         print("  发包档 : %d（%s）粒度 %d Hz  URB %d  提前 %.0f ms"
               % (cur_lv, d['name'], d['hz'], d['urbs'], d['lead']))
+        _caps = usbdac.device_caps(usbdac.cached_profile())
+        print("  位深   : %s（设备可给 %s bit）"
+              % (usbdac.bits_lock_note(),
+                 '/'.join(str(b) for b in _caps['bits'])))
         print("  音量   : %d%%（%s）" % (usbdac.get_usb_volume(),
                                         usbdac.volume_mode_note(
                                             live_usb=(ctx.player is not None
@@ -783,6 +1210,7 @@ def cmd_usb(ctx, args):
         print("  usb on [1|2|3]   开启独占（编号=预热采样率：1=44.1k 2=48k 3=跟随音源）")
         print("  usb off          关闭独占，把 USB 交还系统")
         print("  usb rate         预热采样率菜单（1/2/3）")
+        print("  usb bits 24      输出位深 16/24/32/32f（32f=灵活，能送 32 就送）/auto")
         print("  usb micro        发包档位菜单（0~5，0 最激进，5 最省）")
         print("  usb buffer 40    缓冲毫秒（越小延迟低、越易断续；10~60 常用）")
         print("  usb wait 800     抢占前等系统放开设备的毫秒数")
@@ -829,11 +1257,23 @@ def cmd_usb(ctx, args):
     # ---------- 关闭 ----------
     if sub == 'off':
         from utils import exclusive
+        try:
+            usbdac.disarm_usb()
+        except Exception:
+            pass
+        try:
+            from utils import route as _route
+            _fb = (_route.ROUTE_AUDIOTRACK
+                   if _route.ROUTE_AUDIOTRACK in _route.platform_routes()
+                   else _route.ROUTE_SYSTEM)
+            _route.sync_legacy(_fb)
+        except Exception:
+            pass
         cfg = usbdac.load_config()
         usbdac.save_config({'enabled': False, 'device': cfg.get('device') or ''})
         exclusive.save_config(False)
         usbdac.set_force(False)
-        print("✔ 已关闭独占输出（已存入 progress.json，下次启动不会再启用）")
+        print("✔ 已关闭独占输出（已存入 user_data/progress.json，下次启动不会再启用）")
         # 正在独占播放时，先把接口还回去，否则系统音频会是哑的
         if ctx.player is not None and getattr(ctx.player, 'usb', None) is not None:
             try:
@@ -940,8 +1380,17 @@ def cmd_usb(ctx, args):
         cfg['enabled'] = True
         cfg['device'] = devs[0]
         usbdac.save_config(cfg)
+        try:
+            usbdac.arm_usb()      # 只有这一步之后播放才会真去抢设备
+        except Exception:
+            pass
+        try:
+            from utils import route as _route
+            _route.sync_legacy(_route.ROUTE_USB)   # 输出通道=USB 独占（互斥）
+        except Exception:
+            pass
         print()
-        print(f"✔ 已开启 USB 独占输出: {target}")
+        print(f"✔ 已开启 USB 独占输出（仅本次运行）: {target}")
         prof = usbdac.get_profile(target)
         if prof:
             print(f"   设备：{prof.get('vid')}:{prof.get('pid')} {prof.get('product') or ''}"
@@ -995,7 +1444,7 @@ def cmd_usb(ctx, args):
         cur = usbdac.current_dac_key()
         items = dacprofiles.list_brief()
         print()
-        print("🎧 已记住的 DAC（配置存 dac_profiles.json，按 vid:pid 区分）")
+        print("🎧 已记住的 DAC（配置存 user_data/dac_profiles.json，按 vid:pid 区分）")
         print("=" * 64)
         if not items:
             print("  （还没有记录，播一次就会自动建立）")
@@ -1061,14 +1510,20 @@ def cmd_usb(ctx, args):
         val = (args[1].strip().lower() if len(args) > 1 else '')
         if val == '':
             cur = usbdac.get_micro_level()
+            d = usbdac.micro_level_info(cur)
             print()
             print("🔧 发包档位（0=微帧时间最小、设备压力最大；数字越大越省）")
             print("=" * 62)
-            for d in usbdac.MICRO_LEVELS:
-                mark = ' ←当前' if d['lv'] == cur else ''
-                print("  %d) %-9s %s" % (d['lv'], d['name'], d['note']))
-                print("      粒度 %d Hz（%.0f µs/包）  URB %d  提前 %.0f ms%s"
-                      % (d['hz'], 1000000.0 / d['hz'], d['urbs'], d['lead'], mark))
+            # 当前档位单独highlight一行，省得在一堆档位里找"←当前"
+            print("  当前档位 : %d) %s —— 粒度 %d Hz（%.0f µs/包）  URB %d  提前 %.0f ms"
+                  % (cur, d['name'], d['hz'], 1000000.0 / d['hz'], d['urbs'], d['lead']))
+            print("             %s" % d['note'])
+            print("-" * 62)
+            for x in usbdac.MICRO_LEVELS:
+                mark = '  ←当前' if x['lv'] == cur else ''
+                print("  %d) %-9s %s%s" % (x['lv'], x['name'], x['note'], mark))
+                print("      粒度 %d Hz（%.0f µs/包）  URB %d  提前 %.0f ms"
+                      % (x['hz'], 1000000.0 / x['hz'], x['urbs'], x['lead']))
             print("=" * 62)
             print("  说明：USB 2.0 高速的等时帧固定 125µs，一个端点每帧只能排一个包，")
             print("        所以 0~2 档的“粒度”都是 125µs，差别在队列深度和提前量；")
@@ -1122,7 +1577,17 @@ def cmd_usb(ctx, args):
         if val in ('auto', '0', '跟随'):
             usbdac.set_rate_lock(0)
             usbdac.set_warmup(False)
+            # 顺手清掉"坏档位"记忆：auto 的语义就是"回到全自动、别记仇"
+            try:
+                old_bad = usbdac.known_bad_rates()
+                if old_bad:
+                    usbdac.clear_bad_rates()
+            except Exception:
+                old_bad = []
             print("✔ 预热采样率 = 跟随音源（不锁定、不预热）")
+            if old_bad:
+                print("  已清空\"坏档位\"记忆：%s（这些档位会重新被试）"
+                      % '、'.join(str(x) for x in old_bad))
         else:
             try:
                 hz = int(float(val))
@@ -1140,12 +1605,63 @@ def cmd_usb(ctx, args):
             print("  代价：源文件采样率不同时会轻微变速。下次播放生效。")
         return None
 
+    # ---------- 输出位深（用户显式指定，默认跟随源文件） ----------
+    if sub in ('bits', '位深'):
+        cur = usbdac.get_bits_lock()
+        val = args[1].strip().lower() if len(args) > 1 else ''
+        if not val:
+            prof = usbdac.cached_profile()
+            caps = usbdac.device_caps(prof)
+            print()
+            print("💎 输出位深   当前: %s" % usbdac.bits_lock_note())
+            print("   设备能给的档位: %s" % '/'.join(str(b) for b in caps['bits']))
+            print("-" * 60)
+            print("   1) 16 bit        最小、最省带宽")
+            print("   2) 24 bit        源是 24bit 时的原生档")
+            print("   3) 32 bit        强制 32 bit（设备没有这档会降）")
+            print("   4) 32 bit 灵活   float32 计算精度：设备收 32 就送 32，")
+            print("                    收不了自动降 24 → 16（推荐给\"能高就高\"的用法）")
+            print("   5) 跟随源文件    源多少位就送多少位（默认）")
+            print("   直接输：usb bits 16 | 24 | 32 | 32f（灵活） | auto")
+            print("   说明：位深锁定优先于\"极致完美输出\"的自动顶格；")
+            print("         设备没有这档、或端点装不下，会自动降一档并在起播时说明。")
+            print()
+            return None
+        if val in ('auto', '0', '跟随', '源', '5'):
+            usbdac.set_bits_lock(0)
+            print("✔ 输出位深 = 跟随源文件（设备不支持时自动降档）")
+        elif val in ('32f', 'f32', 'float', 'float32', '灵活', '4'):
+            usbdac.set_bits_lock('f32')
+            print("✔ 输出位深 = 32 bit 灵活模式")
+            print("   设备能收 32 bit 就直接送 32 bit（float32 计算精度，不做额外数值转换）；")
+            print("   收不了会自动降到 24 bit，再不行降到 16 bit，起播时会说明用了哪一档。")
+        else:
+            alias = {'1': '16', '2': '24', '3': '32'}
+            val = alias.get(val, val.replace('bit', '').strip())
+            try:
+                hz = int(float(val))
+            except ValueError:
+                print("✘ 位深要写成 16 / 24 / 32，或 32f（32bit 灵活），或 auto")
+                return None
+            if hz not in (16, 24, 32):
+                print("✘ 只支持 16 / 24 / 32 bit（这个设备是 UAC2 PCM，没有别的档）")
+                return None
+            usbdac.set_bits_lock(hz)
+            print("✔ 输出位深 = %d bit（下一首生效；设备没有这一档会自动降）" % hz)
+        return None
+
     # ---------- 清理残留独占进程 ----------
     if sub in ('cleanup', 'clean', '清理'):
         import subprocess
         n = usbdac.sweep_sinks()
-        left = subprocess.run(['pgrep', '-fa', os.path.join(usbdac.BIN_DIR, 'usbsink')],
-                              capture_output=True, text=True).stdout.strip()
+        left = ''
+        if shutil.which('pgrep'):          # Windows 没有 pgrep，别硬跑
+            try:
+                left = subprocess.run(
+                    ['pgrep', '-fa', os.path.join(usbdac.BIN_DIR, 'usbsink')],
+                    capture_output=True, text=True).stdout.strip()
+            except Exception:
+                left = ''
         print("✔ 已发送 TERM 给残留的独占进程（它们会自己把 USB 接口还回去）" if n
               else "  没有发现残留的独占进程")
         if left:
@@ -1216,14 +1732,32 @@ def cmd_usb(ctx, args):
         if not devs:
             print("⚠️ 没有检测到 USB 音频设备 —— 设备插好了吗？")
             return None
-        print("  即将播放 3 秒正弦波（48kHz / 24bit），请把音量调小一点")
-        print("  ⚠️ 如果弹出授权窗口，请点【确定】")
-        env = dict(os.environ)
-        env.update({'USBSINK_MODE': 'tone', 'USBSINK_RATE': '48000',
-                    'USBSINK_BITS': '24', 'USBSINK_CH': '2',
-                    'USBSINK_BUF': '0.5', 'USBSINK_SECONDS': '3'})
+        # 自测要和真播放用同一套参数：拓扑 + force + 音量补偿 + 微帧档。
+        # 以前这里只塞了 4 个环境变量，既不带 TOPO 也不带 FORCE，
+        # 于是"独占已经开着 force"的时候，自测照样被系统 snd 挡回来，
+        # 还打印一句写死的"安全模式下不会抢占"。
+        dev = usbdac.pick_device() or devs[0]
+        prof = usbdac.get_profile(dev)
+        _force = usbdac.get_force()
         try:
-            r = subprocess.run(['termux-usb', '-r', '-E', '-e', usbdac.LAUNCH, devs[0]],
+            _rate, _bits, _notes = usbdac.choose_format(0, 24, 2, profile=prof)
+        except Exception:
+            _rate, _bits = 48000, 24
+        try:
+            _vmode = usbdac.volume_mode_effective(live_usb=False)
+        except Exception:
+            _vmode = 'sw'
+        sink = usbdac.UsbSink(device=dev, rate=_rate, bits=_bits, ch=2, buf_sec=0.5,
+                              volume_pct=usbdac.volume_percent(), profile=prof,
+                              force=_force, volume_mode=_vmode)
+        env = sink._env()
+        env.update({'USBSINK_MODE': 'tone', 'USBSINK_SECONDS': '3',
+                    'USBSINK_FREQ': '440'})
+        print("  即将播放 3 秒正弦波（%d Hz / %d bit，%s），请把音量调小一点"
+              % (_rate, _bits, 'force 模式：会先断开内核驱动' if _force else 'safe 模式：不抢驱动'))
+        print("  ⚠️ 如果弹出授权窗口，请点【确定】")
+        try:
+            r = subprocess.run(['termux-usb', '-r', '-E', '-e', usbdac.LAUNCH, dev],
                                capture_output=True, text=True, timeout=60, env=env)
             out = ((r.stdout or '') + (r.stderr or '')).strip()
         except subprocess.TimeoutExpired:
@@ -1233,10 +1767,15 @@ def cmd_usb(ctx, args):
         for line in out.splitlines()[-8:]:
             print("  " + line)
         if '正被内核驱动' in out or '占用' in out:
-            print("△ 接口被系统（snd-usb-audio）占着，安全模式下不会抢占。")
-            print("  Android 通常会一直绑定这块声卡，所以真要独占只能用: set-usb on force")
-            print("  force 模式会先断开内核驱动，退出时会 USBDEVFS_CONNECT 绑回去；")
-            print("  仍属有风险操作，建议先确认 set-usb probe 能正确识别拓扑。")
+            if _force:
+                print("△ 已经是 force 模式，但还是被挡住了。多半是接口状态残留：")
+                print("  把 USB 声卡拔下来、等 3 秒再插上，然后重新 usb test。")
+                print("  还不行就 usb cleanup 清掉残留的独占进程，再试一次。")
+            else:
+                print("△ 接口被系统（snd-usb-audio）占着，safe 模式不会抢占。")
+                print("  Android 通常会一直绑定这块声卡，真要独占请用: usb on force")
+                print("  force 会先断开内核驱动，退出时用 USBDEVFS_CONNECT 绑回去；")
+                print("  建议先 usb probe 确认拓扑识别正确。")
         elif 'Device or resource busy' in out or 'No such device' in out:
             print("✘ 设备被占用或状态残留：把 USB 声卡拔下再插上，然后重新 set-usb test")
         elif r.returncode == 0:

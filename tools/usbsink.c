@@ -282,6 +282,13 @@ static int set_alt(int alt)
 /* ===================== 硬件音量（UAC2 Feature Unit） ===================== */
 static int g_vol_unit = 0x02;      /* 描述符里 Feature Unit ID = 2 */
 static int g_vol_min = 0, g_vol_max = 0, g_vol_res = 1, g_vol_ok = 0;
+/* 响度补偿（百分点）：小尾巴推耳机普遍偏小，把要下发的百分比整体抬高。
+   vol 50 + 补偿 10 -> 实际按 60% 下发（p^1.8 曲线下大约多 2.8 dB）。
+   只作用于【硬件音量】，软件音量另有一条链路，不受影响。 */
+static int g_vol_boost = 10;
+/* 控制传输超时（毫秒）。恢复流程里临时改成 120ms：
+   设备被别的程序抢的时候，SET_CUR 很可能一直不回，等满 1 秒就是一次明显的卡顿。 */
+static int g_ctl_timeout = 1000;
 static int g_vol_pct = 100;
 static int g_ctl_fd = -1;
 
@@ -357,6 +364,12 @@ static int volume_set_pct(int pct)
     if (!g_vol_ok) return -1;
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
+    /* 补偿只抬高"发给设备的百分比"，用户看到的刻度不变 */
+    int eff = pct + g_vol_boost;
+    if (eff > 100) eff = 100;
+    if (eff < 0) eff = 0;
+    int pct_user = pct;
+    pct = eff;
     /* 用和软件音量一致的感知曲线：gain = p^1.8 -> dB = 20*log10(gain)。
        这样 vol 50 在硬件/软件两种模式下听感一致，不会再出现"vol 80 听着像 60%"。
        寄存器单位是 1/256 dB，0 dB 在 max 端。 */
@@ -382,9 +395,9 @@ static int volume_set_pct(int pct)
         }
     }
     if (r < 0) return r;
-    g_vol_pct = pct;
+    g_vol_pct = pct_user;          /* 记录用户刻度，不是补偿后的 */
     /* 0% 顺便静音，避免极小音量仍有底噪 */
-    uint8_t mute = (pct == 0) ? 1 : 0;
+    uint8_t mute = (pct_user == 0) ? 1 : 0;
     usb_control(0x21, 0x01, 0x0100, uac2_index(g_vol_unit), &mute, 1, 1000);
     return 0;
 }
@@ -454,7 +467,7 @@ static int clock_set_cur(uint32_t rate);
 static int clock_set_cur(uint32_t rate)
 {
     if (g_uac2) {
-        int r = usb_control(0x21, 0x01, 0x0100, uac2_index_if(g_clock, g_clock_iface), &rate, 4, 1000);
+        int r = usb_control(0x21, 0x01, 0x0100, uac2_index_if(g_clock, g_clock_iface), &rate, 4, g_ctl_timeout);
         if (r >= 0) return r;
         /* 内核的 usbfs 会把 wIndex 低字节当成接口号去校验（UAC2 这里是实体号），
            于是返回 ENOENT。退回 UAC1 的"端点采样率"写法，很多 UAC2 设备也认。 */
@@ -473,7 +486,7 @@ static int clock_set_cur_uac1(uint32_t rate)
     unsigned char b[3] = { (unsigned char)(rate & 0xFF),
                            (unsigned char)((rate >> 8) & 0xFF),
                            (unsigned char)((rate >> 16) & 0xFF) };
-    return usb_control(0x22, 0x01, 0x0100, (uint16_t)g_ep_out, b, 3, 1000);
+    return usb_control(0x22, 0x01, 0x0100, (uint16_t)g_ep_out, b, 3, g_ctl_timeout);
 }
 
 static uint8_t *ring;
@@ -597,7 +610,9 @@ static uint64_t g_frame_acc = 0;
    设备收到的数据量远超实时，听感就是没声/变调。 */
 static double g_t0 = 0.0;
 static int g_next_frame = -1;   /* 下一个包应该落在哪一帧（保证连续） */
-static int g_frame_errors = 0;  /* 帧号跳变次数（排查断续用） */
+static int g_frame_errors = 0;  /* 真正被内核判失败的帧（status!=0） */
+static unsigned long g_len_diffs = 0;  /* 设备实收长度 != 我们要发的长度（仅供参考） */
+static int g_slot_exhausted = 0;       /* 没有空闲槽位、想发发不出去的次数 */
 static long long g_submitted = 0;
 
 static double now_sec(void)
@@ -658,6 +673,71 @@ static void soft_vol_apply(uint8_t *p, size_t bytes)
             }
         }
     }
+}
+
+/* ===== 竞争恢复 =====
+   别的程序（AudioFlinger / Poweramp / 音量键）碰过这块声卡时，内核会把接口
+   停掉或者把端点 stall 掉。以前提交失败就直接 return -errno，主循环见到负数
+   就 stopping=1 收摊 —— 一次 EPIPE 就整首没声。现在就地恢复：
+   清 halt → alt 0 → alt N → 重设时钟；并且限流，避免错误风暴里反复折腾。 */
+static double g_last_recover = 0.0;
+static int g_recover_count = 0;
+static double g_suppress_until = 0.0;   /* 这段时间里的丢帧不再触发自愈/刷屏 */
+
+/* ===== 日志详细级别（usb_sink.log 的写入量控制）=====
+   0 = 只在异常/恢复/自愈时写（安静，适合长期挂机）
+   1 = 默认：健康时每 5 秒一行，异常时每 1 秒（详细三行）
+   2 = 调试：每秒都写（旧行为）
+   另外：连续两次生成的"状态行"内容完全一样时不再重复写，只在下次内容变化时
+   补一句"上一条相同内容重复 N 次" —— 同样的信息，体积小一个数量级。 */
+static int g_verbose = 1;
+static char g_last_stat[512] = "";
+static int g_stat_repeat = 0;
+
+/* 别的程序（AudioFlinger/别的播放器）把设备抢回去时，内核会把驱动重新绑上，
+   我们之前 CLAIM 的接口就没了 —— 光 set_alt 是抢不回来的，必须重新
+   DISCONNECT_CLAIM + CLAIMINTERFACE 一次。 */
+static void reclaim_ifaces(void)
+{
+    if (!g_force) return;
+    int n = (g_nif > 0) ? g_nif : 1;
+    if (g_nif <= 0) g_iflist[0] = g_iface;
+    for (int i = 0; i < n; i++) {
+        int ifno = g_iflist[i];
+        if (ifno < 0) continue;
+        struct usbdevfs_disconnect_claim dc;
+        memset(&dc, 0, sizeof dc);
+        dc.interface = (unsigned int)ifno;
+        dc.flags = USBDEVFS_DISCONNECT_CLAIM_IF_DRIVER;
+        snprintf((char *)dc.driver, sizeof dc.driver, "snd-usb-audio");
+        ioctl(g_fd, USBDEVFS_DISCONNECT_CLAIM, &dc);
+        ioctl(g_fd, USBDEVFS_CLAIMINTERFACE, &ifno);
+    }
+}
+
+static void recover_stream(const char *why)
+{
+    double now = now_sec();
+    if (now - g_last_recover < 0.20) return;
+    g_last_recover = now;
+    g_recover_count++;
+    if (g_recover_count <= 8 || (g_recover_count % 20) == 0)
+        fprintf(stderr, "[恢复] %s → 重新认领接口 + 激活 alt %d + 重设 %d Hz（第 %d 次）\n",
+                why ? why : "端点异常", g_alt, g_rate, g_recover_count);
+    g_suppress_until = now + 0.30;      /* 这次恢复带出来的丢帧不重复报警 */
+    ioctl(g_fd, USBDEVFS_CLEAR_HALT, &g_ep_out);
+    reclaim_ifaces();                   /* 抢回被内核驱动重新绑走的接口 */
+    set_alt(0);
+    set_alt(g_alt);
+    /* 控制请求用短超时：设备被别人占着时 SET_CUR 很容易一直不回 */
+    int saved = g_ctl_timeout;
+    g_ctl_timeout = 120;
+    clock_set_cur((uint32_t)g_rate);
+    g_ctl_timeout = saved;
+    g_t0 = now_sec();
+    g_submitted = 0;
+    g_next_frame = -1;
+    g_frame_acc = 0;
 }
 
 static int fill_and_submit(urb_slot_t *s)
@@ -735,9 +815,17 @@ static int fill_and_submit(urb_slot_t *s)
         u->start_frame = g_next_frame & 0x7FF;
     }
     if (ioctl(g_fd, USBDEVFS_SUBMITURB, u) < 0) {
-        /* 装不下的包数不前进，下次重试 */
-        /* 包数不前进，下次重试 */
-        return -errno;
+        int e = errno;
+        if (e == EPIPE) {
+            /* 端点 stall：清一下 halt 就能继续，没必要重建整条流（重建有可闻的断点） */
+            ioctl(g_fd, USBDEVFS_CLEAR_HALT, &g_ep_out);
+            return 0;
+        }
+        if (e == ESHUTDOWN || e == EPROTO || e == ENODEV || e == ENOENT || e == ECONNRESET) {
+            recover_stream("提交 URB 失败");
+            return 0;                 /* 包数不前进，恢复后下一轮接着试 */
+        }
+        return -e;
     }
     g_submitted += npk;
     if (g_next_frame >= 0) g_next_frame = (g_next_frame + npk) & 0x7FF;
@@ -844,9 +932,30 @@ int main(int argc, char **argv)
         }
     }
     if ((s = get_opt(argc, argv, "--watch-pid"))) g_watch_pid = atoi(s);
+    if ((s = get_opt(argc, argv, "--verbose")))   g_verbose = atoi(s);
+    {
+        const char *vb = getenv("USBSINK_VERBOSE");
+        if (vb && *vb) g_verbose = atoi(vb);
+    }
+    if (g_verbose < 0) g_verbose = 0;
+    if (g_verbose > 2) g_verbose = 2;
     if ((s = get_opt(argc, argv, "--lead")))      g_lead_ms  = atof(s);
     if (g_lead_ms < 0) g_lead_ms = 0;
     if (g_lead_ms > 200) g_lead_ms = 200;
+    /* 在途上限 = URB 数 × 每 URB 包数 × 每包时长。
+       lead 比它大是追不上的：节拍器会一直"欠"着 lead-上限 的时间，
+       日志里就是"提前 -24 ms"，队列永远是满的、一点余量都没有 ——
+       后台被限流或别的程序抢 CPU 时立刻就是一顿。这里把它收到上限以内。 */
+    {
+        double depth_ms = (double)g_nurbs * (double)g_fs * 1000.0 / (double)g_denom;
+        if (g_lead_ms > depth_ms - 1.0) {
+            double cut = depth_ms > 3.0 ? depth_ms - 1.0 : depth_ms * 0.5;
+            fprintf(stderr, "[参数] lead %.1f ms 超过在途上限 %.1f ms"
+                            "（%d URB × %d 包 @ %d Hz），收到 %.1f ms\n",
+                    g_lead_ms, depth_ms, g_nurbs, g_fs, g_denom, cut);
+            g_lead_ms = cut;
+        }
+    }
     if ((s = get_opt(argc, argv, "--alt16")))    g_alt_map[2] = atoi(s);
     if ((s = get_opt(argc, argv, "--alt24")))    g_alt_map[3] = atoi(s);
     if ((s = get_opt(argc, argv, "--alt32")))    g_alt_map[4] = atoi(s);
@@ -1006,6 +1115,13 @@ skip_clock:;
     const char *ctl_path = NULL;
     if ((s = get_opt(argc, argv, "--ctl"))) ctl_path = s;
     if ((s = get_opt(argc, argv, "--vol"))) g_vol_pct = atoi(s);
+    if ((s = get_opt(argc, argv, "--vol-boost"))) g_vol_boost = atoi(s);
+    {
+        const char *vb = getenv("USBSINK_VOLBOOST");
+        if (vb && *vb) g_vol_boost = atoi(vb);
+    }
+    if (g_vol_boost < 0) g_vol_boost = 0;
+    if (g_vol_boost > 40) g_vol_boost = 40;
 
     /* --buf 秒数：越小暂停/切歌响应越快，越大抗抖动越好（默认 0.5s） */
     double buf_sec = 0.5;
@@ -1028,6 +1144,9 @@ skip_clock:;
     }
     if (r == 0) {
         int cur_vol = volume_get();
+        if (g_vol_boost)
+            fprintf(stderr, "[音量] 响度补偿 +%d%%（下发的百分比整体抬高 %d 个点，100%% 封顶）\n",
+                    g_vol_boost, g_vol_boost);
         fprintf(stderr, "[音量] 硬件音量可用：范围 %d ~ %d (1/256 dB, %.1f ~ %.1f dB)，当前 %d\n",
                 g_vol_min, g_vol_max, g_vol_min / 256.0, g_vol_max / 256.0, cur_vol);
         if (volume_set_pct(g_vol_pct) == 0)
@@ -1115,11 +1234,22 @@ skip_clock:;
     /* ==== 主循环：先收完成，再按 1ms 节拍补发，空转时小睡 ==== */
     while (!g_quit) {
         if (g_paused) {
+            /* 暂停：把在途 URB 全部收回来。
+               注意必须同步清掉 slot->busy —— 以前只减 inflight 不清 busy，
+               这些槽位就永远"占着"了：暂停/恢复几次之后可用槽位越来越少，
+               队列变浅 → 每次补包都赶不上 → 听感是"隔一会儿顿一下"，
+               而且切歌（重新起进程）就好了。 */
+            for (int i = 0; i < g_nurbs; i++) slots[i].busy = 0;
             while (inflight > 0) {
                 struct usbdevfs_urb *done = NULL;
-                if (ioctl(g_fd, USBDEVFS_REAPURBNDELAY, &done) < 0 || !done) break;
+                if (ioctl(g_fd, USBDEVFS_REAPURBNDELAY, &done) < 0 || !done) {
+                    /* 一个都拿不到了（可能已被 alt 0 取消），剩下的直接丢弃 */
+                    break;
+                }
+                if (done->usercontext) ((urb_slot_t *)done->usercontext)->busy = 0;
                 inflight--;
             }
+            inflight = 0;
             set_alt(0);
             while (g_paused && !g_quit) {
                 ctl_pump();
@@ -1128,9 +1258,12 @@ skip_clock:;
             }
             if (g_quit) break;
             set_alt(g_alt);
+            clock_set_cur((uint32_t)g_rate);   /* 重新激活后把采样率再设一次 */
             g_t0 = now_sec();          /* 恢复后重新对时 */
             g_submitted = 0;
             g_next_frame = -1;         /* 帧号重新问内核 */
+            g_frame_acc = 0;           /* 小数余量清零，别把暂停期间"欠"的样本一次性补出来 */
+            for (int i = 0; i < g_nurbs; i++) slots[i].busy = 0;
             continue;
         }
 
@@ -1148,14 +1281,29 @@ skip_clock:;
             if (g_next_frame < 0 && done->number_of_packets > 0)
                 g_next_frame = (done->start_frame + done->number_of_packets) & 0x7FF;
             /* 逐包检查：等时包里被内核判失败的帧，就是听感上的"顿一下"。
-               以前只统计 URB 级别的 status，漏掉了真正丢的帧。 */
+               以前只统计 URB 级别的 status，漏掉了真正丢的帧。
+               注意把"状态错"和"长度不同"分开记：
+               长度不同在等时 OUT 上很常见（设备按自己的节拍收），
+               以前把它也算进 g_frame_errors，等于每隔一秒就触发一次[自愈]
+               （set_alt + 重设时钟），听感就是"有规律的顿"。
+               现在只有真正 status!=0 才计入 heal 判据。 */
+            int suppressed = (now_sec() < g_suppress_until);
             for (int k = 0; k < done->number_of_packets; k++) {
-                if (done->iso_frame_desc[k].status != 0) g_frame_errors++;
+                if (done->iso_frame_desc[k].status != 0) {
+                    if (!suppressed) g_frame_errors++;
+                }
                 if (done->iso_frame_desc[k].actual_length != done->iso_frame_desc[k].length)
-                    g_frame_errors++;
+                    g_len_diffs++;
             }
             if (done->status < 0 || done->error_count > 0) {
                 iso_errors++;
+                /* -ENOENT(-2) 是"URB 被内核取消了"，最常见的原因就是接口被
+                   别的程序/内核驱动重新拿走；-ECONNRESET 同理。不立刻恢复的话，
+                   要靠每秒一次的自愈，中间这几百毫秒就是用户听到的卡顿。 */
+                if (done->status == -ESHUTDOWN || done->status == -EPIPE
+                    || done->status == -EPROTO || done->status == -ENOENT
+                    || done->status == -ECONNRESET)
+                    recover_stream("URB 被取消/接口被抢");
                 if (iso_errors <= 5)
                     fprintf(stderr, "[警告] URB 完成异常 status=%d error_count=%d\n",
                             done->status, done->error_count);
@@ -1167,6 +1315,12 @@ skip_clock:;
             if (g_eof && ring_empty()) {
                 stopping = 1;
             } else {
+                /* 诊断：明明该发包了却一个空槽都没有 —— 就是队列被占死/槽位泄漏 */
+                {
+                    int free_slots = 0;
+                    for (int i = 0; i < g_nurbs; i++) if (!slots[i].busy) free_slots++;
+                    if (free_slots == 0 && packets_due() > g_submitted) g_slot_exhausted++;
+                }
                 for (int i = 0; i < g_nurbs && !g_quit; i++) {
                     if (slots[i].busy) continue;
                     int npk = fill_and_submit(&slots[i]);
@@ -1182,42 +1336,102 @@ skip_clock:;
             break;                      /* 收尾：发完剩下的就退出 */
         }
 
-        /* 3) 没事可做就小睡：粒度要细，否则补包会晚到造成断续 */
+        /* 3) 让出 CPU：
+              · 没事可做 -> 200µs
+              · 在途已经排满（等设备把 URB 收走）-> 80µs
+              以前队列满了还在空转，CPU 跑满；后台被限流时更容易顿。 */
         if (!did_something) usleep(200);
+        else if (inflight >= g_nurbs) usleep(200);   /* 队列满：让 CPU 歇一下 */
 
         /* 4) 统计与时限 */
         struct timespec now_ts;
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
         double el = (now_ts.tv_sec - t0.tv_sec) + (now_ts.tv_nsec - t0.tv_nsec) / 1e9;
-        if (el - last_stat >= 1.0) {
+        /* 打多勤：异常时永远 1 秒；健康时按详细级别 5 秒 / 1 秒 / 不打 */
+        {
+            int healthy_now = (g_underrun_packets == 0) && (iso_errors == 0)
+                              && (g_frame_errors == 0) && (inflight > 10);
+            double gap = 1.0;
+            if (healthy_now) {
+                if (g_verbose == 0)   gap = 1e9;   /* 健康就不打 */
+                else if (g_verbose == 1) gap = 5.0;
+            }
+            if (el - last_stat < gap) goto skip_stats;
+        }
+        {
             /* 自愈：丢帧/欠载突然增多，通常是有别的程序（AudioFlinger、音量键、
                其它播放器）动过这块声卡，把 alt 或时钟改了。重新激活一次。 */
             static unsigned long last_bad = 0;
-            unsigned long bad = g_frame_errors + g_underrun_packets;
-            if (bad > last_bad + 2) {
-                fprintf(stderr, "[自愈] 检测到新增丢帧/欠载 %lu，重新激活 alt 与采样率\n",
+            static double last_heal = 0.0;
+            unsigned long bad = (unsigned long)g_frame_errors + g_underrun_packets;
+            /* 只有"内核真的判失败"或"欠载"才自愈，并且：
+               · 窗口内至少要新增 5 次
+               · 两次自愈之间至少隔 5 秒
+               以前长度差异也算进来、门槛只有 2，结果每隔一秒就 set_alt 一次，
+               自己把自己顿出规律来了。 */
+            /* 刚做过恢复的话，这一秒的统计多半是那次恢复带出来的，别再自我触发一次 */
+            if (bad > last_bad + 5 && (el - last_heal) > 5.0
+                && (now_sec() - g_last_recover) > 3.0) {
+                fprintf(stderr, "[自愈] 新增丢帧/欠载 %lu 次，重新激活 alt 与采样率\n",
                         bad - last_bad);
                 set_alt(g_alt);
                 clock_set_cur((uint32_t)g_rate);
+                last_heal = el;
+                last_bad = bad;
+            } else if (bad > last_bad + 5) {
+                /* 还在冷却期：先记账，别重复自愈 */
+                last_bad = bad - 5;
+            } else {
+                last_bad = bad;
             }
-            last_bad = bad;
             last_stat = el;
             {
                 double fps = 0.0;
                 if (el > 0.2 && g_ch > 0 && g_bytes > 0)
                     fps = (double)g_bytes_sent / ((double)g_ch * g_bytes) / el;
-                fprintf(stderr, "[状态] %.1fs 已送 %.1f KB / %.0f 帧每秒(目标 %d) / 欠载包 %lu / "
-                                "异常 %lu / 在途 %d / 帧错 %d%s\n",
-                        el, g_bytes_sent / 1024.0, fps, g_rate, g_underrun_packets,
-                        iso_errors, inflight, g_frame_errors,
-                        (g_soft_vol >= 0) ? " / 软件音量" : "");
-                fprintf(stderr, "       提前 %.1f ms（正=领先实时） / 粒度 %d Hz\n",
-                        (double)(g_submitted - packets_due()) * 1000.0 / (double)g_denom,
-                        g_denom);
-                fprintf(stderr, "       电平 %.1f dBFS  音量 %d%%  增益 %.3f\n",
-                        g_last_rms, (g_soft_vol >= 0) ? g_soft_vol : g_vol_pct, g_soft_gain);
+                /* 健康判定：没有欠载、没有 URB 异常、没有内核判失败的帧，并且在途队列够深。
+                   满足就只打一行 —— 每秒 3 行 × 一小时的日志会把 usb_sink.log 撑到几十 MB，
+                   而且这些数字全是 0 的时候没有任何信息量。 */
+                int healthy = (g_underrun_packets == 0) && (iso_errors == 0)
+                              && (g_frame_errors == 0) && (inflight > 10);
+                if (healthy) {
+                    /* 量化到"变化才看得出"的精度：这样连续几秒内容完全一样时
+                       就能合并成一句"重复 N 次"，不丢任何信息 */
+                    char buf[512];
+                    snprintf(buf, sizeof buf,
+                             "[状态] %.0fs 已送 %.1f MB / %.0f fps / 在途 %d / "
+                             "提前 %.0f ms / %.0f dBFS%s",
+                             el, g_bytes_sent / 1048576.0, fps, inflight,
+                             (double)(g_submitted - packets_due()) * 1000.0 / (double)g_denom,
+                             g_last_rms, (g_soft_vol >= 0) ? " / 软件音量" : "");
+                    if (strcmp(buf, g_last_stat) == 0) {
+                        g_stat_repeat++;
+                    } else {
+                        if (g_stat_repeat > 0)
+                            fprintf(stderr, "%s（上一条相同内容又重复 %d 次）\n",
+                                    buf, g_stat_repeat);
+                        else
+                            fprintf(stderr, "%s\n", buf);
+                        snprintf(g_last_stat, sizeof g_last_stat, "%s", buf);
+                        g_stat_repeat = 0;
+                    }
+                } else {
+                    fprintf(stderr, "[状态] %.1fs 已送 %.1f KB / %.0f 帧每秒(目标 %d) / 欠载包 %lu / "
+                                    "异常 %lu / 在途 %d / 帧错 %d / 长度差 %lu / 无空槽 %d%s\n",
+                            el, g_bytes_sent / 1024.0, fps, g_rate, g_underrun_packets,
+                            iso_errors, inflight, g_frame_errors, g_len_diffs,
+                            g_slot_exhausted,
+                            (g_soft_vol >= 0) ? " / 软件音量" : "");
+                    fprintf(stderr, "       提前 %.1f ms（正=领先实时） / 粒度 %d Hz\n",
+                            (double)(g_submitted - packets_due()) * 1000.0 / (double)g_denom,
+                            g_denom);
+                    fprintf(stderr, "       电平 %.1f dBFS  音量 %d%%  增益 %.3f\n",
+                            g_last_rms, (g_soft_vol >= 0) ? g_soft_vol : g_vol_pct,
+                            g_soft_gain);
+                }
             }
         }
+skip_stats:;
         if (seconds > 0 && el >= seconds) break;
     }
 

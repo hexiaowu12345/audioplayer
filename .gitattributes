@@ -1,10 +1,50 @@
-# 预编译的 C 产物按二进制处理，别让 Git 做换行转换（否则二进制会被改坏、diff 也不好看）
-bin/** binary
-bin/**/* binary
-*.so binary
-
-# 源码统一 LF，Windows 上检出也不要把 CRLF 带进仓库
+# ==================== 换行符策略 ====================
+# 源码统一 LF：Windows 上检出也不要把 CRLF 带进仓库，
+# 否则 .sh 在 Termux 里会报 "bad interpreter: /bin/sh^M"
 * text=auto eol=lf
-*.sh text eol=lf
-*.c text eol=lf
-*.h text eol=lf
+
+*.c    text eol=lf
+*.h    text eol=lf
+*.py   text eol=lf
+*.json text eol=lf
+*.md   text eol=lf
+*.txt  text eol=lf
+*.sh   text eol=lf
+.gitignore     text eol=lf
+.gitattributes text eol=lf
+
+# ==================== 二进制（别让 Git 碰） ====================
+# 预编译的 C 产物：二进制文件一旦被做换行转换就废了，diff 也没意义
+bin/**        binary
+bin/**/*      binary
+tools/*.apk   binary
+*.so          binary
+*.so.*        binary
+*.a           binary
+*.o           binary
+*.dex         binary
+*.apk         binary
+*.png         binary
+*.jpg         binary
+*.jpeg        binary
+*.gif         binary
+*.webp        binary
+*.ico         binary
+*.zip         binary
+*.gz          binary
+*.tar.gz      binary
+
+# ==================== diff 语言识别 ====================
+*.py   diff=python
+*.c    diff=cpp
+*.h    diff=cpp
+*.json diff=json
+*.md   diff=markdown
+*.sh   diff=shell
+
+# ==================== 导出包时的处理 ====================
+# git archive / 发布用的导出：不要把这些噪音带出去
+logs/          export-ignore
+user_data/     export-ignore
+__pycache__/   export-ignore
+*.pyc          export-ignore

@@ -1676,3 +1676,1794 @@
 还需要用户做一步（代码替代不了）：
   点开一次 Termux:API 应用（或设置里强停再打开），确认 termux-battery-status 能秒回，
   再 usb on。API 正常时 termux-usb -l 是几十毫秒，不会有任何等待感。
+
+
+[第三十四次：24bit 被"吃不下"降成 16bit（get_profile 的 vidpid 支路是死代码）；info 永远显示 mpv 系统输出；新增 usb bits]
+图里看到的（两张 com.termux 截图 + 一张 dac_profiles.json）：
+  · 同一首歌，音频信息那一段自相矛盾：
+      位深链路 : 源 24 bit → 解码 s24 → USB 声卡 16 bit（设备吃不下 24 bit，降位）→ 输出 16 bit
+      最终输出 : USB 直连（独占）48 kHz / 16 bit，alt 1
+    而紧接着播放器自己的 [USB] 行却说：
+      [USB] 设备能力: 16/24/32 bit，最高 48000 Hz（来源: descriptor）
+      [USB] 源位深 24 bit 设备支持，按源位深输出
+    设备档案里 alt 2 = 24bit / mps 288 明明在（第三张图就是 dac_profiles.json）
+
+一、为什么"设备吃不下 24 bit"
+  两个地方各算一次输出格式，用的档案却不是同一份：
+    · player._start_usb  ：usbdac.get_profile(cfg['device'])   ← 传的是"记住的那条路径"
+    · 音频信息 / info 页  ：usbdac.get_profile()                ← 自己 pick_device()
+  pick_device() 拿到的是 termux-usb -l 列出来的设备。它列的是【所有 USB 设备】，
+  而且独占期间那台小尾巴可能不在列表里 / 排在后面，于是传进去的路径跟 paths 表对不上：
+      key = paths.get(dev)  ->  None
+  get_profile 接下来本该按 VID:PID 兜住，但那行写的是：
+      if vidpid and key == vidpid and vidpid in d['profiles']:
+  key 是 '/dev/bus/usb/001/002'，vidpid 是 '06cb:1594' —— 永远不相等，
+  所以这条支路是【死代码】，直接掉到 DEFAULT_PROFILE（只有 16bit / mps 192）
+  → fits(48000, 24bit) = 288000 > 192000 → 判"装不下" → 降到 16 bit → 显示"设备吃不下 24 bit"。
+  播放器那边因为传了正确路径，拿到的是真档案，所以同一首歌两处说法互相打架。
+
+  修法
+    · get_profile：删掉那个恒假的条件，路径对不上时按 VID:PID 认设备，并顺手把
+      新路径写回 paths（下次直接命中）。同时保留一条反向保护：
+      如果这个路径上记的本来就是【另一台】设备（换了尾巴），一律用兜底档案，
+      不许把老 alt 表套上去（那是会出电流声的老问题）
+    · 音频信息 / info 改成用"播放器真正会用的那份档案"：
+      _pipeline_targets(..., profile=usbdac.get_profile(cfg['device']))
+    · 播放中优先用会话里的实数：UsbPlayback.info() 多带 alt / profile，
+      engine 起播时把 live 传给 print_pipeline_info
+
+二、info 里"输出"永远是 mpv 那句
+  cmd_info → print_detail_info → output.summary_line()，那是 mpv 参数说明，
+  根本不知道独占的存在，所以不管是不是独占都打印
+      "系统默认（mpv 自动选 AO，不加任何参数）· 位深/采样率交给系统"
+  修法
+    · print_detail_info(meta, index, total, live_out=None)：有 live_out 就直接用
+    · cmd_info / cmd_status 先问会话：ctx.player.usb.info() → "
+      USB 直连（独占）48 kHz / 24 bit，alt 2"
+    · 没有活动会话时才按配置推算（独占开着就用 _pipeline_targets，否则写系统输出）
+  实测（24bit/48k 的故乡 Homeland.flac）
+      音频信息  → 位深链路 : 源 24 bit → 解码 s32 → USB 声卡 24 bit（alt 2） → 输出 24 bit
+                 最终输出 : USB 直连（独占）48 kHz / 24 bit，alt 2
+      info      → 输出 : USB 直连（独占）48 kHz / 24 bit，alt 2
+
+三、顺手修的坑
+  · usb_bad_rates 被误伤：之前只要"猜的档位起不来"就 mark_rate_bad()，
+    结果 Termux:API 卡死导致的失败把 44.1k 永久拉黑了（实测 known_bad_rates=[44100]，
+    所有 44.1k 源又被重采样成 48k）。现在只有错误里出现"退出码 6 / 不接受 / 格式协商 / 采样率"
+    才记坏档位，别的失败只重试不改记忆
+  · usb rate auto 顺手清空坏档位记忆（并在清掉时告知清掉了哪几档）
+
+四、新功能：位深可以直接选了（用户提的"位深无法直接控制"）
+  · 设置项 usb_bits_lock（设备级，默认 0 = 跟随源文件）
+  · 命令：usb bits        看菜单（当前值 + 设备能给的档位）
+          usb bits 16/24/32 锁定
+          usb bits auto   跟随源文件
+  · 优先级：位深锁定 > 极致完美输出的"自动顶格"
+      锁 24 + perfect 开 → 24 bit（不再被顶到 32）
+      设备没有这一档 → 自动降一档并说明
+      端点装不下（mps 不够）→ 再降一档并说明
+  · usb 状态页多一行"位深 : 跟随源文件（设备可给 16/24/32 bit）"
+
+  实测
+      锁定 auto + perfect 开 → 32 bit（提示"极致完美：位深顶到 32 bit"）
+      锁定 24   + perfect 开 → 24 bit（不再乱提示顶格）
+      设备只有 16bit 档时锁 24 → 16 bit，并提示"这枚设备没有这一档，改用 16 bit"
+
+
+[第三十五次：usb bits 增加"32bit 灵活"档；usb micro 菜单顶上新增"当前档位"一行]
+用户要求两处小改动，都已落地。
+
+一、usb bits 新增第 4 档：32 bit 灵活（float32 计算精度）
+  语义：解码本来就走 float32（ffmpeg fltp/s32），这一档的意思是
+        "设备能收 32 bit 就直接送 32 bit；收不了自动降到 24，再不行降到 16"。
+        不做额外的数值转换，也不会因为设备只有 16bit 档就卡住不出声。
+  存储：progress/dac_profiles 里 usb_bits_lock 现在可以是
+        0（跟随源文件）/ 16 / 24 / 32 / 'f32'（灵活）
+  实现
+    · utils/usbdac.py：新增 BITS_FLEX='f32'；get_bits_lock() 认 'f32'/'32f'/'float'/
+      'float32'/'flt'；set_bits_lock() 同样接受这些写法；新增 bits_lock_note()
+      给界面统一出一句话
+    · _apply_bits_lock()：f32 分支按 32 → 24 → 16 找第一个"设备有这档且端点装得下"
+      的位深，并在起播时说明用了哪一档
+    · module/system.py：usb bits 菜单改成 5 项（16/24/32/32bit 灵活/跟随源文件），
+      命令支持 usb bits 32f | float | 灵活 | 4；usb 状态页的"位深"一行改用 bits_lock_note()
+  实测（打桩，不写真实设置）
+      真实档案（16/24/32）  + f32 → 32 bit｜"按 32 bit 直送（float32 计算精度）"
+      只有 16bit 的设备档案   + f32 → 16 bit｜"这枚设备/端点给不了 32 bit，已按 16 bit 输出"
+      f32 与 perfect 同时开 → 仍按 f32 的判定走，不会再叠加"顶格 32"的提示
+
+二、usb micro 菜单：先把"当前档位"打在顶上
+  以前只能在一堆档位里找行尾那个"←当前"。现在菜单顶部多一块：
+      🔧 发包档位（0=微帧时间最小、设备压力最大；数字越大越省）
+      ==============================================================
+        当前档位 : 2) standard —— 粒度 8000 Hz（125 µs/包）  URB 16  提前 30 ms
+                   125µs/包 + 16 URB + 领先 30ms：标准微帧档（推荐起点）
+      --------------------------------------------------------------
+        0) insane ...   ←当前（当前位置仍然保留标记，两处都在）
+  实测输出确认：当前档位那一行 + 列表里的 ←当前 同时显示。
+
+改动文件：utils/usbdac.py、module/system.py
+测试：~/agent_work/t/t_bits2.py（菜单/写入/f32 三种设备能力分支）
+回归：t1210 / t1210b / t1210d / smoke1210 / t_eof_judge / t1210_retry / sim_real /
+      t_apistuck / t_bits / t_bits2 全部通过，编译无警告
+
+
+[第三十六次：启动时 info 误报"USB 直连（独占）"；kHz 显示把 44100 写成 44]
+两个问题一次说清了，都在同一条显示链上。
+
+一、info 在"刚启动 + 没插耳机"时报 USB 直连（切歌后正常）
+  链路：cmd_info → _live_out_line(ctx) 没有活会话 → print_detail_info(live_out=None)
+        → _pipeline_targets() 自己判断"现在是不是独占"
+  判断条件是：
+        usb_active = bool(devs) or (bool(cfg['device']) and usbdac.devs_query_failed())
+  而 _DEVS_CACHE 的初始状态是 {'v': [], 'ok': False, ...} —— 也就是"还没查过"
+  和"查失败"长得一模一样。程序刚起来、一次 termux-usb -l 都还没跑的时候，
+  devs_query_failed() 返回 True，加上设置里记着设备路径，于是被当成"独占中"，
+  info 就打印了 USB 直连。切歌以后 list_devices() 真的查过一次（返回 []
+  = 确实没设备），ok 变 True，判断就正常了 —— 这就是"启动时错、切歌后对"的原因。
+
+  修法（utils/usbdac.py）
+    · _DEVS_CACHE 增加 asked 字段：真正跑过一次 termux-usb -l 才置 True
+    · devs_query_failed() 改成 "asked and not ok" —— "还没问过"不算"问失败了"
+    · _pipeline_targets 的条件补上括号并留注释，避免以后再踩
+  实测：asked=False → devs_query_failed()=False；没插耳机 + 独占开着 →
+        info 输出行 = 系统音频输出（由 Android 音频栈 决定）
+
+二、"44 kHz" 应该是 44.1
+  USB 直连那一行是手写的 '%d kHz' % (rate // 1000)，44100 被整除成 44。
+  改成统一用 scanner 里已有的 _khz()（44100→44.1 kHz、48000→48 kHz、96000→96 kHz）：
+    · core/scanner.py _pipeline_targets 的 how（音频信息 / info 共用）
+    · module/playback.py _live_out_line（独占会话那一行）
+  实测：44.1 kHz / 48 kHz / 88.2 kHz / 96 kHz / 192 kHz 都对。
+
+回归：11 个脚本全过（新增 t_khz.py），全部模块编译通过。
+
+
+[第三十七次：独占改成"手动开启"（删掉热插拔轮询）；暂停/恢复后卡顿（槽位泄漏 + 自愈每秒误触发）]
+用户报的两个问题，一个在 Python 层，一个在 C 层。
+
+一、"以为开了独占、其实没拿到授权"，而且启动时自动独占没起作用
+  现场表现：检测到 DAC + 设置里独占是开着的 → 播放器认为已独占 → 这一首"秒退"，
+  引擎判失败直接进下一首；界面上还写着"已独占"，但手机上根本没弹授权框。
+  原因有三层：
+    1) should_try_usb() / player.start() 只看 settings.usb_enabled，
+       "上次开着"被当成"这次也要抢"，重开播放器就会自动尝试
+    2) _usb_autostart() 启动时会自己申请一次授权；申请失败也只是打印一行，
+       设置里 enabled 仍是 True，下一首继续抢
+    3) wait_for_action() 里每 ~5 秒跑一次 termux-usb -l 做"热插拔自动切独占"，
+       这个轮询既会在 Termux:API 卡住时把主循环钉住，也会在没授权时
+       把播放器推进"以为独占成功"的分支
+  按用户要求改成"手动开、不自动恢复"：
+    · utils/usbdac.py 新增会话开关 _SESSION['armed']：
+        usb_armed() / arm_usb() / disarm_usb()
+      should_try_usb() 里增加 `if not usb_armed(): return False`
+    · core/player.py：exclusive 配置是 termux 后端但没 armed 时，_excl = None
+      → 不碰设备，直接走系统输出（不会再"秒退一首"）
+      顺带：起播失败且退出码 3 / 日志含权限字样时，提示
+      "没拿到设备授权 —— 先在终端输入 usb on，弹窗点【确定】"
+    · module/system.py：usb on 授权成功后才 arm_usb()；usb off 时 disarm_usb()
+      状态页把三种状态分开写：
+        已开启（本次运行已授权，播放时真独占）
+        设置已保存，但本次运行还没开启 —— 输入 usb on 手动开启
+        未开启
+    · core/engine.py：_usb_autostart() 不再自动申请授权/抢设备，只报告状态；
+      wait_for_action() 里那段每 5 秒的 termux-usb -l 轮询【整段删除】
+    · 显示层（core/scanner.py _pipeline_targets）：没 armed 就不写"USB 直连"，
+      而是 "独占设置开着，但本次运行还没 usb on —— 走系统输出"
+  实测（打桩）
+      没 armed：info → 系统音频输出（由 Android 音频栈 决定），player.usb = None ✔
+      usb on：  info → USB 直连（独占）48 kHz / 32 bit，alt 3 ✔
+      usb off： 回到系统音频输出 ✔
+
+二、暂停后恢复播放卡顿（32 位机上"隔一会儿顿一下"，64 位机上一直顿）
+  查 tools/usbsink.c，找到两个"会自己制造规律性卡顿"的 bug：
+
+  (1) 暂停时 URB 槽位泄漏
+      if (g_paused) {
+          while (inflight > 0) {
+              REAPURBNDELAY ... ; inflight--;
+          }                     // ← slot->busy 从来没清！
+  槽位被 reaped 掉、完成回调再也不会来，但 slots[i].busy 永远是 1。
+  于是每暂停/恢复一次就永久少几个可用槽位；槽位少了 = 在途队列变浅 = 每次补包都
+  差一点点 = 听感"隔一会儿顿一下"。而切歌/重放会重启 usbsink 进程，槽位重新分配，
+  所以"切歌以后就正常"——和用户描述完全对得上。
+  修：暂停时先全部 busy=0；reap 到的也清 busy；收完 inflight=0；
+      恢复后 set_alt(g_alt) → clock_set_cur(rate) 重新设一次时钟 →
+      g_frame_acc=0（不要把暂停期间"欠"的样本一次性补出来）→ 槽位再清一遍。
+
+  (2) [自愈] 每秒误触发
+      if (g_frame_errors + g_underrun_packets > last_bad + 2) { set_alt(); clock_set_cur(); }
+  而 g_frame_errors 把"actual_length != length"也算进去了。等时 OUT 上设备实收长度
+  与我们要发的长度不完全相等很常见（它按自己的节拍收），于是几乎每秒都触发一次
+  [自愈] → set_alt(0)+set_alt(alt)+重设时钟 = 一次真实可闻的停顿，而且周期固定。
+  修：长度差异单独记 g_len_diffs（只观测不参与判据）；只有 status!=0 的帧错和
+      欠载才计入；门槛 2 → 5；两次自愈之间至少隔 5 秒（冷却期只记账不动作）。
+
+  (3) 顺带加了两个诊断计数（[状态] 行会打印）
+      · 长度差 g_len_diffs  —— 设备实收长度和我们要发的不一致多少次
+      · 无空槽 g_slot_exhausted —— 该发包了却一个空槽都没有的次数（槽位泄漏指征）
+      以后再有卡顿，看这两个数就能判断是"队列被占死"还是"设备那边没收"。
+
+  编译：arm64-v8a 已重新编好（bin/arm64-v8a/usbsink 23:03），
+        gcc -Wall 无警告。
+        注意 tools/build.sh 只会编【本机架构】，`build.sh armeabi-v7a` 只是把产物
+        放进那个目录名（不会真交叉编译），所以 32 位那台机器要在它自己上面重编一次：
+            cd /sdcard/下载/audioplayer && bash tools/build.sh
+        （bin/armeabi-v7a 里现有的那份是那台机器编的，别拿这台机器的产物去覆盖）
+
+
+[第三十八次：后台偶发卡顿 + 同时放别的音频更剧烈（在途队列比提前量还浅 + 一次 EPIPE 就收摊）]
+先看证据（用户给的 usb_sink.log 状态行，最要紧的几列）：
+    [状态] 1.0s 已送 379.1 KB / 48300 帧每秒(目标 48000) / 欠载包 0 / 异常 0
+           / 在途 16 / 帧错 0 / 长度差 0 / 无空槽 150 / 软件音量
+           提前 -26.8 ms（正=领先实时） / 粒度 8000 Hz
+  · 无空槽 每秒涨 ~150 次  -> 主循环一直在"想发但没空槽"里打转（CPU 空转）
+  · 提前 -26.8 ms          -> 节拍器永远欠着 26ms，追不上
+  · 在途 16 且常年满        -> 队列深度 = 16 URB × 8 包 × 125µs = 16ms
+  也就是说：queue 里最多只能装 16ms，却按 30ms 的提前量在排节拍 ——
+  物理上不可能达到，结果就是【余量为零】：后台被限流、或者别的程序来抢 CPU/USB，
+  立刻就是一顿。micro 档位怎么调都没用，因为问题不在档位，在"深度 < 提前量"。
+
+修法一：让在途深度 >= 提前量
+  · tools/usbsink.c 启动参数解析后加一段校验：算 depth_ms = URB数 × 包数 × 1000 / 粒度，
+    lead 超过 depth-1ms 就收到 depth-1ms，并打印
+      [参数] lead 30.0 ms 超过在途上限 16.0 ms（16 URB × 8 包 @ 8000 Hz），收到 15.0 ms
+  · utils/usbdac.py 反过来按 lead 反推 URB 数：
+      nurbs >= int(lead / 每URB毫秒) + 8   （上限 96）
+    实测各档（每 URB 8 包）：
+      insane   8000Hz  lead 8ms   -> 32 URB  在途 32ms  ✓
+      turbo    8000Hz  lead 15ms  -> 24 URB  在途 24ms  ✓
+      standard 8000Hz  lead 30ms  -> 38 URB  在途 38ms  ✓（原来是 16）
+      half     4000Hz  lead 30ms  -> 23 URB  在途 46ms  ✓
+      quarter  2000Hz  lead 40ms  -> 18 URB  在途 72ms  ✓
+      coarse   1000Hz  lead 60ms  -> 15 URB  在途 120ms ✓
+
+修法二：队列满时让出 CPU
+  · 主循环原来是"只要有完成就立刻补发"，队列满了还在空转（日志里无空槽 150/s）。
+    现在：did_something 而且 inflight >= g_nurbs 时 usleep(80)。
+    后台被限流的环境里，少烧 CPU 就少掉帧。
+
+修法三：别的程序来抢声卡时不再"整首没声"
+  以前 fill_and_submit 里 SUBMITURB 失败就直接 return -errno，主循环见到负数
+  stopping=1 收摊 —— AudioFlinger 一碰这块设备（或者音量键、别的播放器），
+  一次 EPIPE/ESHUTDOWN 就整首断掉。现在新增 recover_stream()：
+      [恢复] 提交 URB 失败 → 清 halt + 重新激活 alt N + 重设时钟
+  触发点：SUBMITURB 返回 EPIPE/ESHUTDOWN/EPROTO/ENODEV/ENOENT；
+         URB 完成状态是 -ESHUTDOWN/-EPIPE/-EPROTO。
+  限流 0.25 秒一次，前 8 次和每 20 次打一行日志，不会在错误风暴里反复折腾。
+
+关于 /sdcard/termux-plugin_execution_command.log 那条报错
+  UsbAPI$UsbService.runListAction → ResultReturner → java.io.IOException: Connection refused
+  15:28:08 UTC（本地 23:28）那条，和我们第三十条分析过的"回声"是同一件事：
+  我们这边 termux-usb -l 超时后把客户端杀了（或清理残留进程），Termux:API 那边
+  回头往已经关掉的 socket 写结果，于是它自己记一条 Connection refused。
+  它不代表"独占失败"，只是那次查询没人接。
+  第三十七次已经把每 5 秒的轮询删掉了，查询次数大幅下降；超时也压到 3 秒，
+  所以这条日志应该明显变少。要是还频繁出现，说明 Termux:API 又在卡，
+  点开一次 Termux:API 应用即可。
+
+编译与验证
+  · arm64-v8a 重编通过（bin/arm64-v8a/usbsink 00:02，含新代码；家目录副本已同步），
+    gcc -Wall 无警告
+  · Python 侧 14 个测试脚本全过（新增 t_queue / t_queue2，专门验"在途 vs 提前量"）
+  · 32 位那台机器仍需在它自己上面 bash tools/build.sh 重编（build.sh 只编本机架构）
+
+
+[第三十九次：A+B 混合音量（音量键轮询 + 通知栏按钮），硬件音量响度补偿 +10%]
+用户要的两件事：①用系统音量键调音量（像 Poweramp 那样有音量条）；
+②硬件音量偏小，整体再抬 10% 左右。
+Shizuku 虽然能用（rish 会话 uid=1000 system，settings get 约 16ms），但用户明确
+不要额外权限，所以走"只要 Termux:API"的 A+B 方案。
+
+一、A：轮询系统音量（音量键 → 播放器）
+  原理：音量键改的是系统 STREAM_MUSIC，独占时对我们没影响，正好可以当"输入信号"。
+  实测（本机）
+      termux-volume 读一次 395 ms；music 流 0~15 档（每档 6.7%）
+      30Hz 轮询实际只能跑到 ~16Hz（单次 44ms）→ 这里改成 0.6 秒一次，
+      按键到生效 ≈ 0.4~1.0 秒
+  实现（utils/volkeys.py + core/engine.py）
+      · VolBridge.read_system() 读 music 流；apply_pct() 落到播放器
+      · engine._apply_volume_pct()：hw 写 FIFO（usbsink 实时）/ sw 实时缩放 / mpv IPC
+      · 起播时以【播放器存的音量】为准并写回系统：否则插上小尾巴那一刻会被
+        volume_music_usb_headset（实测是 0）拉到静音，听感就是"一插就没声"
+      · 自己写系统音量后 1.5 秒内忽略轮询结果，避免自己触发自己
+      · Termux:API 连续 3 次读失败 → 退避到 5 秒一次，并只提示一次
+
+二、B：通知栏按钮（-2% / +2% / 静音）
+  · termux-notification --id 1001 --ongoing --priority low（不响不震），
+    按钮 action 只是 `echo - >> $TMPDIR/audioplayer_vol.cmd`
+  · 播放器有个 0.15 秒 stat 一次的小线程读这个文件、读完清空 —— 不阻塞、不会卡住通知
+  · 实测写 "+ + - mute" → 应用序列 62 64 62 0，文件清空 ✔
+  · 通知内容会随音量刷新（0.8 秒防抖），同一 id 原地更新，不会堆
+
+三、硬件音量响度补偿（tools/usbsink.c + utils/usbdac.py）
+  硬件音量走 gain = p^1.8 曲线：vol 50 = -10.8 dB，小尾巴推耳机确实偏小。
+  新增 usb_vol_boost（默认 10，范围 0~40，设备级设置），下发时把百分比整体抬高：
+      vol 30% +10 → 40%   -18.8 dB → -14.3 dB  (+4.5 dB)
+      vol 50% +10 → 60%   -10.8 dB →  -8.0 dB  (+2.8 dB)
+      vol 80% +10 → 90%    -3.5 dB →  -1.6 dB  (+1.9 dB)
+      vol 100%    → 100%   0 dB（封顶，不会溢出）
+  只作用于硬件音量；软件音量（usbsink 缩放 / mpv）不受影响，两者听感会有约 3dB 差，
+  想回到原曲线：volkeys boost 0。起播日志会打一行
+      [音量] 响度补偿 +10%（下发的百分比整体抬高 10 个点，100% 封顶）
+
+四、命令
+  volkeys                  看状态（轮询/通知/补偿/采样次数/最后错误）
+  volkeys on / off         开关轮询（音量键）
+  volkeys notify on / off  开关通知栏按钮（默认开）
+  volkeys boost 10         硬件音量补偿（0~40）
+  vol 面板里也会多出"响度补偿 +10%"和"音量键: 轮询:开 通知按钮:开 系统音量:15/15 …"两行
+  另外 vol 改完音量会顺手写回系统（termux-volume music N），系统音量条数值才对得上
+
+五、注意
+  · 轮询每 0.6 秒起一个 termux-volume 进程（约 400ms），Termux:API 不稳时自动退避；
+    彻底不想要就 volkeys off，vol 命令照常可用
+  · 通知按钮是 low 优先级、不响不震；觉得占地方 volkeys notify off
+  · 32 位那台仍需自己 bash tools/build.sh 重编（补偿在 C 里）
+  · 测试脚本：t_volkeys.py（命令面板）、t_volkeys2.py（按键链路 + 按钮文件链路）
+
+
+[第四十次：通知栏音量按钮没出现 —— Termux:API 的通知被系统拦了]
+现象：volkeys 打开了通知按钮（默认开），但通知栏里只有 Termux 自己的
+      "2 sessions (wake lock held)"，没有"播放器音量"那条。
+
+排查（全部只读/静默）
+  · termux-clipboard-set / -get 往返正常          → API 服务活着，写操作没问题
+  · termux-notification --title TEST1 --content hello → 返回 0，但
+  · termux-notification-list 里只有三条：quark 的推广、vivo 的"开发模式"、Termux 会话
+    → 我们的通知【根本没被挂上去】，不是参数写错、也不是 id 冲突
+  · 每次 termux-api 调用都会先打一行
+    "Unsupported argument type: --el api_server_starttime NNN"
+    这是客户端(termux-api 二进制)和 API 应用版本之间的老提示，read 类命令不受影响
+  · /sdcard/termux-plugin_execution_command.log 已经不在，没有新的 API 报错可看
+
+结论：com.termux.api 的通知被系统/ROM 关掉了（vivo 常见：装完默认不给通知，
+      或者"智能通知/电池优化"把它静音）。所以 termux-notification 返回成功但什么都没发生。
+
+处理
+  · utils/volkeys.py 新增 verify_notification()：发完通知后查一次
+    termux-notification-list，确认真的挂上了；没挂上就直说原因和开法：
+        设置 → 通知管理/应用通知 → Termux:API → 允许通知
+        （vivo 还要关掉它的"智能通知/电池优化"）
+  · 音量键那条（A，轮询 termux-volume）不受影响，照常工作；
+    通知按钮（B）等权限打开后，重开播放器或用 volkeys notify off/on 一次就会挂出来
+
+另外：排查时在 Shizuku 里 pkill 了 rish 的 loader，Shizuku 服务随后
+      "Request timeout"，需要用户手动重开一次 Shizuku（本次功能不依赖它）。
+
+
+[第四十一次：通知改成"歌名 + 艺术家·专辑 + 进度时间 + 音量"，按钮改成 ⏮ ⏯ ⏭（< || >）]
+用户的最终口径：不要进度条（不画 ▕███░░▏）、不要封面、要显示播放进度（时间）、
+按钮改成上一首/暂停/下一首，并且修掉"用别的方式改音量、通知上的百分比不更新"的 bug。
+
+通知现在的样子（实测发出去的真实内容）
+    标题: 故乡 Homeland                       ← 元数据 title，没有就用文件名（去扩展名）
+    内容: HOYO-MiX · 洞穴寓言（下篇）          ← artist · album
+          3:12 / 5:47　音量 60%               ← 进度时间 + 音量
+    按钮: ⏮ ⏯ ⏭
+
+实现
+  · utils/volkeys.py
+      build_content()：拼上面那两行。缺 artist 写"未知艺术家"，没有时长就不写时间，
+        暂停时补一个"已暂停"；音量取 state['applied']（so 任何来源改音量都会体现）
+      update_notification()：固定 id 原地刷新；最短间隔 NOTIFY_MIN_GAP=0.5s
+      _tick_loop()：播放中每 2 秒刷一次（只为了让时间走），暂停时不刷
+      按钮动作：echo prev / toggle / next >> $TMPDIR/audioplayer_vol.cmd
+        prev → 播放器命令 last；next → next；toggle → 空命令（播放器的暂停/继续
+        就是绑定在"直接按回车"那个空命令上）
+      verify_notification() 改成按"包名 == com.termux.api"判定 ——
+        termux-notification-list 里我们的 id 报成 0、标题又随歌名变，按包名最稳
+  · core/engine.py
+      _now_playing(ctx)：title(元数据→文件名) / artist / album / pos / dur / playing
+      _notify_command(line)：把通知按钮的命令塞回 _cmd_queue，不直接操作播放器
+      _start_volbridge 把这两个回调传给 VolBridge
+
+修掉的 bug：音量显示不同步
+  以前只有"通知按钮"那条路会刷新通知；用 vol 命令或音量键（A 轮询）改音量时，
+  apply_pct() 只改了播放器、没刷通知，所以通知上一直是旧百分比。
+  现在 apply_pct() 里统一调 update_notification()，三条来源（音量键 / vol 命令 /
+  通知按钮）都会刷新，0.5 秒防抖。
+
+实测
+  · 元数据缺 title → 退回文件名："故乡 Homeland" ✔
+  · 无 artist → "未知艺术家"；无时长 → 不显示时间段 ✔
+  · 暂停时内容尾部多一个"已暂停" ✔
+  · 真发一条通知，termux-notification-list 读回：
+        标题 故乡 Homeland / 内容 "HOYO-MiX · 洞穴寓言（下篇）⏎3:12 / 5:47　音量 60%" ✔
+  · 模拟按 ⏮ ⏭ → 播放器收到 ['last', 'next'] ✔
+  · 17 个测试脚本全过（新增 t_notify2.py），全部模块编译通过
+
+还没做的（说清楚）
+  · 通知里没有进度条、没有封面、不能拖拽 seek（Termux:API 的能力边界，前面写过）
+  · 时间 2 秒一跳；通知被系统或用户清掉后，重开播放器或 volkeys notify on 会重新挂出
+
+
+[第四十二次：恢复分类隔离 —— 分类命令不再能在顶层裸跑]
+问题：第三十次那会儿为了让 "usb rate auto" 不被拦，我在 _dispatch_impl 里加了一步
+      "分类命令直接执行"，结果是 play/set/sys 三个分类等于取消了：
+      任何分类下的命令在顶层都能裸跑。现在还没重名，但一旦有（比如 set 的 vol
+      和 play 里将来加的 volume），就没人能确定敲的是哪个。
+
+修法（core/engine.py）
+  · 删掉那一步，回到"分类命令必须带分类"的规矩：
+        set-usb rate auto     （前缀式）
+        set usb rate auto     （空格式）
+        set → usb rate auto   （先进分类，之后同类命令都不用带前缀）
+  · 提示改成可以直接照抄的完整命令，不再只骂一句"顶层不能直接敲"：
+        ⚠️ 「usb」属于【设置】分类，顶层不能裸跑
+           可以照抄：set-usb rate auto
+           或者：   set usb rate auto   （先进分类，之后同类命令都不用带前缀）
+           看全部分类：help
+  · 表层命令（basic）照常：help / status / info / next / last / replay / forward /
+    switch / 空命令（暂停继续）等不受影响
+  · 通知按钮发的是 last / next / 空命令，全是 basic，所以照样能用
+
+实测（~/agent_work/t/t_ns.py）
+  顶层裸跑 usb / usb rate auto / vol / vol 60 / perfect / audio → 全部被拦并给出照抄写法 ✔
+  set-usb rate auto / set usb rate auto / set-vol 60 → 正常执行 ✔
+  进 set 分类后敲 vol → 正常 ✔
+  help / status → 正常 ✔
+  rish 之外不涉及权限，18 个测试脚本全过，编译通过，空目录启动冒烟正常
+
+
+[第四十三次：通知不显示 —— 是我自己的测试脚本把开关写死了（volkeys_notify=False）]
+现象：用户那边通知栏看不到"播放器"那条。
+
+真凶（不是代码逻辑，是测试污染）
+  progress.json 里躺着 "volkeys_notify": false。
+  来源：t_volkeys.py 里有一句 dispatch('volkeys notify off')，
+  而 cmd_volkeys → volkeys.set_pref() → utils.storage.save_settings()
+  走的是【真实设置】，不经过我在测试里给 usbdac._patch_settings 打的桩。
+  之后我又整批跑了回归，于是这个 False 一直留在用户的设置里 ——
+  桥启动时 prefs.notify=False，压根不会去发通知。
+
+处理
+  · 清掉 progress.json 里的 volkeys_notify / volkeys_poll（走回默认：轮询开、通知开）
+  · t_volkeys.py 顶部加桩：VK.set_pref / VK.get_prefs 都换成内存版，
+    测试再也不会写真实开关（这类"测试改用户设置"的坑以后一律这么堵）
+  · 顺手确认 progress.json 现在没有 volkeys_* 残留
+
+端到端复验（~/agent_work/t/t_bridge_e2e.py，真的拉起桥、真的查通知列表）
+  [音量] 音量键桥已启动（轮询系统音量，通知按钮已挂出）
+  列表里 com.termux.api 的通知: 1
+    标题: Chronologika
+    内容: Hinkik · 旧时 ⏎ 1:33 / 3:34　音量 48%
+  verify_notification = True
+  br.stop() 之后 → com.termux.api 的通知: 0（收得干净）
+  注意内容里的"音量 48%"：桥检测到系统音量（7/15≈47%）后应用并刷新了通知 ——
+  这同时证明第四十一条修的"非按钮改音量也刷新"确实生效了
+
+用户侧要做的：重开播放器（旧进程还按老的 notify=False 在跑）
+
+
+[第四十四次：通知做成"三组按钮"（点正文翻页）、暂停图标跟状态走、内容加到三行]
+用户的要求：通知能不能更高、按钮太小、想加 play 分类的命令、暂停/播放图标换一下。
+
+先说做不到的（Termux:API 的能力边界，不是不写）
+  · 通知高度：只能靠"内容行数"自然变高（多写几行 → 展开后更高）；
+    按钮那一行的高度/字号是系统画的，改不了
+  · 按钮大小：同上，按钮只有"文字"这一个可控项，尺寸由系统决定
+  · 自定义布局（RemoteViews/SeekBar/自定义配色）：要写 APK
+
+能做的，都做了：
+  1) 暂停/播放图标跟状态走
+       播放中 → 中间按钮显示 ⏸（按它 = 暂停）
+       已暂停 → 显示 ▶（按它 = 继续），内容里同时补"已暂停"
+  2) 三组按钮，点通知正文翻页（因为只有 3 个按钮位）
+       A：⏮ ⏯ ⏭            上一首 / 暂停 / 下一首
+       B：⏪ ⏩ 🔀            快退10s / 快进10s / 随机
+       C：🔁 🔂 ↩            单曲循环 / 列表循环 / 切回 A
+     翻页用 termux-notification --action（点正文触发），翻完立刻重发同一条通知；
+     内容第三行会写当前是哪一组：
+        点通知换按钮：A · 上一首/暂停/下一首
+  3) 内容现在是三行（也就顺带把通知撑高了一点）
+        第1行：艺术家 · 专辑
+        第2行：1:27 / 3:34　音量 48%（暂停时追加"已暂停"）
+        第3行：点通知换按钮：A · …
+  4) play 分类的命令接进去了
+     按钮动作 → echo <动作> >> $TMPDIR/audioplayer_vol.cmd → 桥读取后
+       prev    → last
+       next    → next
+       toggle  → 空命令（播放器的暂停/继续就绑在"直接按回车"上）
+       fwd-10  → forward -10
+       fwd+10  → forward +10
+       random  → random
+       loop    → loop
+       listloop→ listloop
+       page    → 只翻按钮组，不打扰播放器
+     实测：模拟按 B 组三个按钮 → 播放器收到 ['forward -10', 'forward +10', 'random'] ✔
+
+实测（~/agent_work/t/t_notify3.py，真发通知 + 读 termux-notification-list）
+  A / 播放中：标题 Chronologika；内容 "Hinkik · 旧时 ⏎ 1:27 / 3:34　音量 48% ⏎ 点通知换按钮：A · …"
+  A / 暂停后：内容尾部多"已暂停"，中间按钮变 ▶
+  点一次 → B 组（内容第三行变成 B · 快退10s/快进10s/随机）
+  再点一次 → C 组（C · 单曲循环/列表循环/切回A）
+
+注：点正文翻页依赖 --action，如果你的 ROM 上点通知正文是"打开 App"而不是触发动作，
+    那三组按钮就翻不动 —— 到时候告诉我，我把翻页改成"占用一个按钮位"，
+    比如 A 组换成 ⏮ ⏸ ⏭，B 组用 ⏭ 长按……（不行）那就把 ⏭ 让给"≡"。
+
+
+[第四十五次：通知改成"菜单式翻页"（每页 2 个动作 + 菜单 ›），按钮字改成中文]
+用户反馈：某些设备点正文不会触发 --action，翻页会失效；并且问"一行能不能放四个按钮"、
+"按钮能不能大一倍"。
+
+先回答两个"不行"（都是 Termux:API 的硬边界，已核实）
+  · 一行四个按钮：不行。termux-notification 只有 --button1/2/3，
+    客户端脚本里 grep 不到 button4，传了也没用
+  · 按钮大一倍：不行。按钮的高度/字号/内边距都是系统画的，客户端只能给"文字"
+
+所以改成"菜单式"，把翻页交给按钮，不再依赖点正文：
+  第1页 基础      [上一首]        [暂停]/[播放]     [菜单 ›]
+  第2页 跳转      [下一首]        [快退10s]         [菜单 ›]
+  第3页 快进/随机 [快进10s]       [随机]            [菜单 ›]
+  第4页 循环      [单曲循环]      [列表循环]        [菜单 ›]
+  点「菜单 ›」→ 下一页，第4页之后回到第1页（不打扰播放）
+
+顺带把按钮字从 ⏮⏯⏭ 换成中文（"上一首/暂停/菜单 ›"）：
+  字号是系统的，没变大，但中文比小图标清楚得多，实际好按；
+  暂停/播放这一个是"按状态换字"：播放中显示"暂停"，暂停时显示"播放"。
+
+内容第三行会写当前是哪一组：
+    按钮组 1/4 基础（点「菜单 ›」翻页）
+
+实测（~/agent_work/t/t_notify4.py + 抓 subprocess 参数）
+  第1页 播放中 → ['上一首', '暂停', '菜单 ›']
+  第1页 暂停   → ['上一首', '播放', '菜单 ›']
+  第2/3/4页    → ['下一首','快退10s','菜单 ›'] / ['快进10s','随机','菜单 ›'] /
+                 ['单曲循环','列表循环','菜单 ›']
+  按「菜单 ›」三次 → 内容依次变成 2/4、3/4、4/4，再一次回到 1/4
+  第2页按钮模拟 → 播放器收到 ['next', 'forward -10']
+  点正文也仍然是翻页（--action 那条保留），支持的 ROM 上多一个入口
+
+如果嫌 4 页太多/按钮字太长被截断，告我一声，我改成 3 页或者换回图标。
+
+
+[第四十六次：播放模式三合一（顺序→单曲→列表→随机），通知压回 3 页；顺手堵住 termux-api 僵尸进程]
+用户指出：单曲循环 / 列表循环 / 随机播放 本来就是互斥的，三个开关能合成一个，
+还能省掉一页。
+
+一、新增 play 分类命令 mode（别名 pm）
+     mode            轮转：顺序 → 单曲 → 列表 → 随机 → 顺序
+     mode 单曲/列表/随机/顺序   （也认 0 1 2 3、loop/random/list/shuffle）
+   四个状态互斥，一条命令设一个、清其余：
+       current_play_mode(ctx) -> ('顺序'|'单曲'|'列表'|'随机', 说明)
+       随机优先级最高，其次单曲，其次列表
+   顺手把老命令也补成互斥：cmd_loop 开单曲时关掉列表+随机；
+   cmd_listloop 开列表时关掉单曲+随机；cmd_random 开随机时关掉另两个。
+   status 里多一行：模式 : 列表（列表循环）
+
+二、通知压回 3 页，第 3 页那个按钮直接显示当前模式
+     第1页 基础   [上一首]  [暂停]/[播放]  [菜单 ›]
+     第2页 跳转   [下一首]  [快退10s]      [菜单 ›]
+     第3页 其它   [快进10s] [模式:顺序]    [菜单 ›]
+   · "模式:xxx" 按钮按一下轮转到下一个模式，按钮字和内容第三行都会立刻更新
+   · engine._now_playing() 多返回一个 mode 字段（来自 current_play_mode）
+   · 内容第三行：按钮组 3/3 其它　模式 顺序（点「菜单 ›」翻页）
+   实测：连按 5 次 → 顺序/单曲/列表/随机/顺序，三个布尔开关每次只有一个 True ✔
+
+三、顺手堵了一个真问题：termux-api 僵尸进程
+   实测发现 termux-api 客户端积到 171 个（Termux:API 应用挂住时）：
+   termux-volume 是 shell 脚本，真正干活的 libexec/termux-api 是它的子进程，
+   以前 subprocess.run(timeout=) 只杀父进程，子进程留下来。
+   改法（utils/volkeys.py）
+     · 新增 _run_killable()：start_new_session + 超时 os.killpg(9)，一次收干净
+     · termux-volume 读取和 termux-notification 发送都改走它
+     · 连续 3 次读失败时 sweep_stale_clients() 清一次残留
+   实测：连读 3 次（API 卡着）→ 残留 1、0、0（以前是每次都涨）
+   已手工清掉当时积的 171 个。
+
+四、测试用例加固
+   t_notify3/4、t_bridge_e2e 之前会因为"termux-notification-list 无响应"直接红，
+   现在遇到 API 挂起会打印"跳过这次检查"；并且测试统一用 NOTIFY_ID='1999'，
+   不再覆盖用户正在看的那条通知（之前同 id 被测试删过）。
+
+
+[第四十七次：通知按钮顺序按用户定的来（上一首 → 播放/暂停 → 下一首 → 快进 → 快退 → 模式）]
+每页 3 个按钮位，最后一位固定「菜单 ›」，所以每页放 2 个动作、共 3 页：
+
+    第1页 上一首/暂停   [上一首]   [暂停]/[播放]   [菜单 ›]
+    第2页 下一首/快进   [下一首]   [快进10s]       [菜单 ›]
+    第3页 快退/模式     [快退10s]  [模式:xxx]      [菜单 ›]
+
+实测（抓真实下发的参数）
+  播放中：第1页 ['上一首','暂停','菜单 ›'] / 第2页 ['下一首','快进10s','菜单 ›']
+          / 第3页 ['快退10s','模式:单曲','菜单 ›']
+  已暂停：第1页中间按钮变 ['播放']，内容尾部追加"已暂停"
+  内容第三行仍是：按钮组 3/3 快退/模式　模式 单曲（点「菜单 ›」翻页）
+9 个相关测试全过，编译通过。
+
+
+[第四十八次：通知按钮定稿 —— 4 页，模式紧跟下一首，最后一页放音量 ±2%]
+用户要求：模式挪到"下一首"后面；最后再给一个加减 2% 音量的按钮。
+每页 3 个按钮位、末位固定「菜单 ›」，所以每页 2 个动作，正好 4 页：
+
+    第1页 上一首/暂停   [上一首]     [暂停]/[播放]   [菜单 ›]
+    第2页 下一首/模式   [下一首]     [模式:单曲]     [菜单 ›]
+    第3页 快进/快退     [快进10s]    [快退10s]       [菜单 ›]
+    第4页 音量          [音量 -2%]   [音量 +2%]      [菜单 ›]
+
+  音量按钮：从当前值 ±2，范围夹在 0~100；按完立刻 apply + 写回系统音量
+  （写回是为了让系统音量条数值跟着变，也让 A 轮询不会把它当成"用户按键"再镜像一次）。
+
+实测
+  4 页按钮：['上一首','暂停','菜单 ›'] / ['下一首','模式:单曲','菜单 ›'] /
+           ['快进10s','快退10s','菜单 ›'] / ['音量 -2%','音量 +2%','菜单 ›']
+  连按：50% → 52% → 54% → 52%，每次都写回系统（WRITE_SYS 52/54/52）✔
+  9 个相关测试全过，编译通过。
+
+
+[第四十九次：已知限制（不改）—— 和系统音量共用 STREAM_MUSIC，精度被 15 格音阶吸走]
+用户观察：按音量键时系统按它自己的 15 格音阶走（每格 6.67%），而我们内部是 50 刻度
+（每格 2%）；按一下往往"不到位"，而且过两秒左右又被吸回原来的档位。
+
+机制（确认过，不是 bug）
+  · 系统 STREAM_MUSIC 的 max_volume = 15，一格 = 100/15 ≈ 6.67%
+  · 我们写回系统（write_system）时会量化：target = round(pct * 15 / 100)
+    → 52% 落到 8/15（53.3%），54% 落到 8/15，56% 才到 9/15
+  · 轮询那一侧同理：读到 8/15 → 53.3% → 吸附成 53%
+  两条路径一叠加，我们的 2% 精度在"共享系统音量"这条路上必然被抹平成 6.67% 一格，
+  所以会出现"按一下没变化 / 过一会儿又回原档"的观感。
+
+结论：这是 Android 音量体系决定的，播放器这边修不了（除非不共用 STREAM_MUSIC，
+      也就是自己写一个 MediaSession/APK 或用硬件音量完全脱离系统音量）。
+已知且接受，不改。
+
+真想要 50 刻度的精度时的备选（都没做，记在这里）
+  · 通知里的 ±2% 只改播放器、不写回系统 —— 精度保住了，但系统音量条数值会和实际不一致
+  · 折中：±2% 不写回，等 2 秒没有新的按键后再写回一次（写回时仍会被量化到 6.67%，
+    但至少连续微调时不会被逐次吸附）
+  · 硬件音量模式下，`vol 51` 这种终端微调本身是不受系统音量影响的（只走 FIFO）
+
+
+[第五十次：独占模式下把音量键当"2% 精调旋钮"（非独占仍跟系统 15 格）]
+背景：第四十九条记的那个限制 —— 系统 STREAM_MUSIC 只有 15 格（每格 6.67%），
+      按绝对值镜像会把我们的 2% 精度抹平，还会把值吸回系统档位。
+      但独占输出时我们的音量本来就只在 usbsink 里生效，完全可以不理会系统那个绝对值。
+
+改法
+  1) VolBridge 新增 exclusive_fn（engine 注入 _usb_exclusive_live：
+     usb_armed() 且 ctx.player.usb 还活着才算独占）
+  2) 轮询分两种模式
+       独占：只看【变化量】。系统每 +1 格 → 我们 +2%；-1 格 → -2%
+             （15 格 × 2% 的"旋钮"语义，不再按绝对值映射）
+             系统音量到 0 或到顶时，把我们当前音量写回系统一次（"回中"），
+             否则按到头就没法继续了
+       非独占：维持原样，按绝对值跟随系统 15 格
+  3) 通知页数跟着状态变：独占 4 页（多一页"音量 -2% / +2%"），
+     非独占 3 页（那一页没意义，会被系统吸掉）
+  4) volkeys 状态行多一段：音量键: 独占精调(±2%) / 跟随系统(15格)
+
+实测（~/agent_work/t/t_excl_vol.py，把 15 格系统音量和 50 刻度都按真实量化规则模拟）
+  独占：系统 9→10→11 格 → 播放器 52→54→56%；反向 10→9 格 → 54→52%
+        按到系统 0/15 时自动回中到 8/15，播放器继续能按 ✔
+  非独占：系统 8/9/10 格 → 53/60/67%（绝对映射，和以前一样）✔
+  页数：独占 4 页、非独占 3 页 ✔
+  状态行：轮询: 开　音量键: 独占精调(±2%)　通知按钮: 关　系统音量: 8/15　播放器: 67%
+
+副作用（要知道）
+  · 独占时系统音量条不再和播放器音量一一对应：系统那一格只是"旋钮刻度"，
+    到边界会被我们悄悄拨回中间
+  · 退出独占（usb off / 拔线）后自动回到"跟随系统"的绝对映射
+
+
+[第五十一次：通知常驻（可开关）—— 暂停久了通知消失的问题]
+现象：暂停时间一长，通知栏那条就不见了（vivo 会把 low 优先级的常驻通知当"可清理"对象，
+      而且暂停时我们不再刷新，更容易被清）。
+
+做法
+  1) 新设置项 volkeys_pin（默认开）
+       volkeys pin on / off        开关常驻
+  2) 常驻开的时候：
+       · 通知优先级 low → default（low 在不少 ROM 上更容易被自动清理）
+       · _tick_loop 在【暂停中】也每 60 秒做一次自检：
+           调 termux-notification-list 看还在不在，不在就补发一次
+         补发有 30 秒冷却，避免"补发失败 → 每 60 秒刷一条错误日志"
+       · 播放中照旧每 2 秒刷进度，不需要额外自检
+  3) volkeys 面板和状态行都会显示"通知常驻：开/关"、"常驻: 开"
+
+实测（~/agent_work/t/t_pin.py，把 PIN_CHECK 缩成 0.1 秒观察）
+  pin=开：暂停中模拟"通知被清掉" → 自检发现后补发 1 次，用的优先级是 default ✔
+          （加了冷却后不再连发）
+  pin=关：同样被清掉 → 补发 0 次 ✔
+  播放中：仍然按 TICK 周期刷新进度 ✔
+  11 个测试全过，编译通过，progress.json 里没有测试残留（默认全开）
+
+用法回顾
+  volkeys                  面板（看轮询/通知/常驻/响度补偿/按钮组）
+  volkeys pin on|off       常驻开关
+  volkeys notify on|off    通知开关（关掉就整条都没了）
+  volkeys on|off           音量键轮询开关
+
+
+[第五十二次：系统通道播放时音量偏小 —— 系统音量 × mpv 音量 = 双重衰减]
+现象：走系统通道（非独占）时用物理音量键调，前面几档正常，系统音量掉到 5/15 以下
+      就几乎听不见，越往下越夸张。
+
+原因（是 bug，不是错觉）
+  · 系统音量 STREAM_MUSIC 会把音频压一次（5/15 = 33%）
+  · 播放器自己还给 mpv 传了 --volume=<我们存的音量>（默认 50%）
+  · 两者相乘：33% × 50% ≈ 17%；2/15 时 13% × 50% ≈ 6.7% → 基本没声
+  前面几档看着"正常"是因为 15/15 时 100% × 50% = 50%，还听得出来。
+
+修法（谁管音量就只让一个人管）
+  1) core/player.py
+       · 新增 _bridge_active（音量键桥在跑）和 _external_volume（音量交给系统）两个标记
+       · 每首起播时算：_external_volume = (没走独占) and 桥在跑
+       · 这种情况下 mpv 一律 --volume=100，不再叠自己的增益
+       · set_volume() 在 _external_volume 时直接返回（不改 mpv）
+  2) core/engine.py
+       · _apply_volume_pct：非独占时只记设置、不去改 mpv（系统音量已经生效）
+       · 桥启动时把 _bridge_active=True 告诉播放器
+  3) module/system.py
+       · _stop_bridge 时清掉两个标记（volkeys off 后音量回到 mpv 自己管）
+       · vol 命令在系统通道下按"写系统音量是否成功"判断"已实时生效"
+
+实测（~/agent_work/t/t_doublevol.py）
+  桥在跑 → mpv 命令行带 --volume=100；桥关掉 → 恢复 --volume=50
+  系统 15/10/5/2 格：以前 50%/33%/17%/7% → 现在 100%/67%/33%/13%
+  （同一格数下响度大约回到原来的 2 倍，低端尤其明显）
+  13 个测试全过，编译通过，空目录启动冒烟正常
+
+附带说明
+  · 独占模式不受影响：独占时音量走 usbsink 的硬件/软件音量，mpv 不参与
+  · 如果你把 volkeys 关掉（volkeys off），音量重新由 mpv 自己管，行为和以前一致
+
+
+[第五十三次：放别的音频时还卡 —— usbsink.log 里抓到了真凭据，恢复流程太重]
+证据（usb_sink.log，最近一次播放）
+    [警告] URB 完成异常 status=-2 error_count=0     ← -ENOENT：URB 被内核取消
+    [警告] ... 连 5 条
+    [自愈] 检测到新增丢帧/欠载 350，重新激活 alt 与采样率
+    [状态] ... 异常 27 / 在途 10 / 帧错 350
+    [恢复] 提交 URB 失败 → 清 halt + 重新激活 alt 3 + 重设 48000 Hz（第 8 次）
+  也就是说：别的程序一碰这块声卡，内核把我们的 altsetting 打掉 → 在途 URB 全被取消
+  （status=-2）→ 我们要么等"每秒一次的自愈"，要么走"提交失败"那条恢复 ——
+  而那条恢复里 set_alt(0) + 2ms + set_alt(alt) + 重设时钟（控制传输超时 1 秒！）
+  就是用户听到的那一下卡。
+
+改法（tools/usbsink.c）
+  1) 恢复流程瘦身 + 变快
+       · 先 CLEAR_HALT，再【重新认领接口】（DISCONNECT_CLAIM + CLAIMINTERFACE）——
+         内核驱动重新绑上去之后，光 set_alt 是抢不回来的
+       · 去掉 set_alt 之间的 2ms 睡；SET_CUR 用短超时：新增 g_ctl_timeout，
+         恢复期间临时降到 120ms（以前固定 1000ms，设备不回就是硬等 1 秒）
+       · 恢复后重置 g_t0/g_submitted/g_next_frame/g_frame_acc
+  2) 触发条件补全
+       · URB 完成状态 -ENOENT(-2) / -ECONNRESET 也算"接口被抢"，立刻恢复，
+         不再靠每秒一次的自愈（那中间几百毫秒就是卡顿）
+       · 提交失败时：EPIPE 只 CLEAR_HALT 重试（不重建整条流）；
+         ESHUTDOWN/EPROTO/ENODEV/ENOENT/ECONNRESET 才走完整恢复
+  3) 恢复带出的丢帧不再连环报警：新增 0.3 秒抑制窗口，
+     窗口内的丢帧不累加、也不触发自愈；自愈另外加一条
+     "3 秒内刚恢复过就跳过"
+  4) 队列满时空转太凶（日志里"无空槽"每秒涨 3000）：sleep 80µs → 200µs
+
+抗抖动余量（utils/usbdac.py，纯配置）
+  · MICRO_LEVELS 的提前量抬高：turbo 15→20、standard 30→45、half 30→45、
+    quarter 40→50、coarse 60→80（insane 保持 8，它本来就是激进档）
+  · 队列深度仍按 lead 反推（URB = lead/每URB毫秒 + 8），保证 深度 > 提前量
+  · 用户当前的 standard 档：lead 30→45ms，URB 16→53，在途深度 53ms
+    —— 手里常备 53ms 音频，600ms 级的抖动也能扛过去
+
+没法验证的部分（说明）
+  · 手上没有正在被别人抢的 DAC，只能靠"重编 + 静态检查 + 仿真"，真机效果等用户反馈
+  · 如果还有卡顿，看 usb_sink.log 里 [恢复] 的次数和"无空槽/帧错"两列：
+        [恢复] 频繁  → 是接口反复被抢（可以试 usb micro 3/4，粒度粗一点更抗抢）
+        帧错 高      → 是内核判失败，属设备/USB 链路问题
+
+
+[第五十四次：日志瘦身（健康时一行）+ REPL 里退出后提示符糊在 >>> 后面]
+用户两件事：
+
+一、[状态] 日志瘦身
+  判定"没有问题"的条件（用户提的，我按这个做）：
+      欠载 == 0 且 异常(URB) == 0 且 帧错 == 0 且 在途 > 10
+  满足时只打一行：
+      [状态] 96s 已送 36.0 MB / 48015 fps / 在途 38 / 提前 -1 ms / -1 dBFS
+  不满足（有一条不为 0 / 在途太浅）就打回原来的三行详细版（欠载/异常/帧错/长度差/无空槽
+  + 提前量 + 电平）。
+  以前不管有事没事每秒都打三行、一小时能写到几十 MB，而且数字全是 0 时毫无信息量。
+
+二、在 python REPL 里退出后：>>> 后面继续冒 ♬ >、输入被抢、还报异常
+  根因：提示符系统是"装上去就不拆"的 ——
+    · sys.stdout 被换成 _PromptAwareStdout，退出后还挂着
+    · stdin 读线程阻塞在 sys.stdin.readline()，永远醒不过来 → 继续吃掉 REPL 的输入
+    · 提示符守护线程还在后台每 80ms 试着补一个 ♬ >
+  修法（core/engine.py + run.py）
+    · 新增 uninstall_ui()：恢复 sys.stdout、把 waiting/busy/visible 全部清掉、置 _UI['enabled']=False
+    · 读线程改用 _readline_ui()：select 带 100ms 超时，UI 一关就立刻返回 None 并退出，
+      不再抢 stdin（这是"输入混乱"的根）
+    · 提示符守护线程的循环条件改成 while _UI['enabled']
+    · start_input_worker() 每次重新开始播放时把 switch 打开
+    · start_playback 用 try/finally 调 uninstall_ui；run.py 再兜一层；另注册了 atexit
+  实测：install → 跑 → uninstall 之后
+      sys.stdout 从 _PromptAwareStdout 变回 TextIOWrapper
+      ui_active() = False
+      再 print 一行只有 "OK"，没有 ♬ >
+      _readline_ui() 立刻返回 None（读线程能自己收手）
+
+三、关于"报错说日志已保存在 logs/error.log，但那文件不存在"
+  全项目只有一条相关提示：utils/diag.py 的
+      [日志] 已记录这次异常：/storage/emulated/0/下载/audioplayer/logs/errors.log
+  而 error() 里写文件是包在 try/except: pass 里的 —— 写失败也照样说"已记录"。
+  现在改成：
+    · 写成功才说"已记录"，写失败直接说"没能写进文件（原因）"并给出目标路径
+    · 实测：正常 → ok；故意指到不可写路径 → fail: FileNotFoundError(...)
+  另外现场手动验证过 logs/errors.log 能正常创建写入（当前它在，里面有这次的测试条目）。
+
+
+[第五十五次：通知"模式"按钮点了没反应；usb test 被写死的"安全模式"挡住]
+一、通知按钮 → 终端报"属于【播放控制】分类"
+  原因：第四十二次恢复分类隔离之后，分类命令不能顶层裸跑了，
+  而通知按钮发的正是裸命令（'mode' / 'loop' / 'listloop' / 'random'）。
+  桥把 'mode' 塞进命令队列 → dispatch 在顶层执行 → 被拦成
+  "「mode」属于【播放控制】分类，顶层不能裸跑"。用户猜的"是不是忘加 play-"完全正确。
+  修法（utils/volkeys.py _handle_btn）：
+      loop → play-loop      listloop → play-listloop
+      random → play-random  mode → play-mode
+    其余保持：prev→last / next→next / toggle→空命令 / fwd±N→forward ±N（这三个都是表层命令）
+  实测：这三条命令在 顶层 / set 分类 / play 分类 里都能正常执行，没有分类警告。
+
+二、usb test 在独占(force)时仍提示"被系统 snd 占着"
+  原因：自测那段只塞了 4 个环境变量（MODE/RATE/BITS/BUF），
+  · 不带 USBSINK_TOPO（拓扑）→ 用兜底拓扑
+  · 不带 USBSINK_FORCE  → 即使设置里 force 开着，自测也是 safe 模式，当然抢不过 snd-usb-audio
+  · 提示语还是写死的"安全模式下不会抢占… 只能用 set-usb on force"
+  修法（module/system.py cmd_usb test）：
+  · 改成构造一个 UsbSink 并取它的 _env()，再覆盖成 tone 模式 ——
+    这样拓扑 / force / 音量 / 响度补偿 / 微帧档 / URB / 提前量 全部和真播放一致
+  · 起播提示改成实际参数："即将播放 3 秒正弦波（48000 Hz / 24 bit，force 模式：会先断开内核驱动）"
+  · 被挡住的提示分两种：已经 force 了还挡住 → 让他拔插一次 + usb cleanup；
+    没开 force → 才提示 usb on force
+  实测（打桩，抓真实 env）：
+      USBSINK_MODE=tone RATE=48000 BITS=24 SECONDS=3 FREQ=440
+      VOL=52 VOLBOOST=10 FORCE=1 URB=53 LEAD=45.0 TOPO=--ac-iface 0 --as-iface 1 …
+      输出："即将播放 3 秒正弦波（48000 Hz / 24 bit，force 模式：会先断开内核驱动）"
+  11 个相关测试全过，编译通过。
+
+
+[第五十六次：目录收拾 —— 配置进 user_data/，日志进 logs/]
+问题：项目根目录被运行期文件占满了（progress.json / dac_profiles.json /
+      usb_devices.json / scan_cache.json / playlists.json / usb_sink.log 混在代码旁边），
+      看起来跟源码一样，删也不知道能不能删。
+
+新布局
+  user_data/   progress.json     播放进度 + 全局设置
+               dac_profiles.json 按 vid:pid 分开的 DAC 配置
+               usb_devices.json  探测到的设备拓扑
+               scan_cache.json   扫描缓存
+               playlists.json    自定义歌单（之前放在根目录）
+               usb_audio.json / usb_exclusive.json（老版本遗留，若存在）
+  logs/        session-*.log / errors.log / usb_sink.log / collect-*.log
+  （根目录只剩代码目录 + README + 改进项目.txt）
+
+实现
+  · 新增 utils/paths.py：集中定义 USER_DIR / LOG_DIR，并提供 user()/log()/root()、
+    ensure_dirs()、migrate_once()
+  · import 时自动迁移（幂等）：
+        progress.json dac_profiles.json usb_devices.json scan_cache.json
+        playlists.json usb_audio.json usb_exclusive.json  →  user_data/
+        usb_sink.log[.1]                                   →  logs/
+    新位置已有同名文件时：老文件小就直接删、大就改名 *.migrated 留档（不覆盖数据）
+  · 各模块路径改为新位置：storage / dacprofiles / scancache / playlists / usbaudio /
+    usbdac（PROFILE_FILE、CONFIG_FILE、4 处 usb_sink.log 引用）
+  · diag：LOG_DIR 用 paths；report 打包时从 user_data 取 progress/dac_profiles，
+    usb_sink.log 从 logs 取
+  · module/system.py：`log usb` 读 logs/usb_sink.log；
+    用户可见的提示改成 "存进 user_data/progress.json" 这种说法
+  · .gitignore：把 user_data/ 加进去（logs/ 之前就在）
+  · README 目录结构补上 user_data/ 与 logs/ 的说明
+
+实测
+  · 迁移后根目录：没有任何 .json / .log
+  · user_data：dac_profiles.json progress.json scan_cache.json usb_devices.json
+  · logs：errors.log session-2026121x.log usb_sink.log
+  · 再跑一次启动冒烟：根目录依旧干净，设置/设备档案都能正常读到
+    （ex_force=True micro=2 lead=45 bits_lock=0 profiles=['06cb:1594'] 全在）
+  · 13 个测试全过，全部模块编译通过
+
+
+[第五十七次：起播时"Termux:API Error"连弹四条 —— 是我们自己在反复读通知列表]
+图里看到（~/readpicture/Screenshot_20261211_214523.jpg）：
+  · 播放器那条常驻通知正常（歌名 / 0:51 / 2:48 音量 40% / 按钮组 1/3 上一首/暂停·菜单）
+  · 通知栏里另外叠了 FOUR 条 "Termux:API Error / Error in ResultReturner"
+
+日志（/sdcard/termux-plugin_execution_command.log，13:44:57 UTC = 本地 21:44:57）：
+    Error in ResultReturner:
+    java.lang.NullPointerException: Attempt to invoke virtual method
+    'StatusBarNotification[] NotificationListenerService.getActiveNotifications()'
+    on a null object reference
+        at NotificationListAPI.listNotifications
+  也就是 termux-notification-list 拿不到 NotificationListenerService。
+
+根因（是我们自己的自检太积极，不是 API 坏了）
+  第四十/四十一次加的 verify_notification() 用 termux-notification-list 查"通知还在不在"。
+  但读通知列表需要【通知使用权】（设置 → 通知使用权/特殊应用权限 → Termux:API），
+  这和"允许通知"是两个不同权限。没给它，每次调用 API 都会抛 NPE、并自己弹一条
+  "Termux:API Error" 通知 + 往 /sdcard 写一份错误报告 —— 我们起播时自检一次、
+  暂停时每 60 秒一次，于是连弹四条。
+
+改法（utils/volkeys.py）
+  1) verify_notification() 里加"一次性判定"：
+       · 调用抛异常，或返回的列表是空的（正常手机不可能一条通知都没有）
+         → 标记 state['list_unreliable']=True，并只打印一次原因：
+             读不到通知列表（…）—— 多半是没给 Termux:API「通知使用权」
+             设置 → 通知使用权/特殊应用权限 → Termux:API → 允许
+             在那之前不再反复读列表（每次读都会让 API 弹一条错误通知），
+             常驻改成每 5 分钟盲补发一次。
+       · 之后 verify_notification() 直接返回 None，不再调用 API
+  2) 常驻自检降级：list_unreliable 时不再"查列表 + 精准补发"，
+     改成每 5 分钟盲补发一次（同一个 id 重发就是原地刷新，不堆通知、不打扰）
+  3) start() 里只有 verify 明确返回 False（拿到了列表但没有我们那条）才报警，
+     返回 None（读不到）不报警
+
+实测（~/agent_work/t/t_nolist.py，模拟"没有通知使用权"）
+  第一次自检：打印一次原因 + list_unreliable=True，API 调用 1 次
+  再调 5 次：调用次数仍是 1（一次都没再打）
+  暂停中常驻循环跑 0.3 秒（PIN_CHECK 缩到 0.05s）：读列表次数 1（不再增长）
+12 个相关测试全过，编译通过。
+
+用户侧可选
+  · 不授权「通知使用权」也行：现在最多只会看到 1 条 API 错误通知，而且常驻照样工作
+  · 想恢复"精确自检"（通知被清掉立刻补发而不是等 5 分钟）：给 Termux:API 开通知使用权
+
+
+[第五十八次：起播时引导用户开「通知使用权」，先提示、3 秒后自动弹设置页]
+用户要求：这个权限得开好（否则 API 的错误通知会和真报错混在一起，调试环境不干净）；
+要"先打印提醒，过几秒再弹出授权界面"。
+
+怎么弹（实测过的三条，按可靠性排序）
+  1) am start -a android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS
+     ✔ 这台机器（vivo / Android 10）实测可用：打印
+        Starting: Intent { act=android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS }
+  2) am start -n com.android.settings/.Settings$NotificationAccessSettingsActivity（兜底）
+  3) termux-am start -a ...（需要 Termux 应用的 am socket，这台报
+     "Could not connect to socket"，所以排在最后）
+  试过但不可行的：termux-open-url "intent:#Intent;..." → Activity not started, unable to resolve
+  （Android 的 intent: URI 只有浏览器能解析，这台没有能接的）
+
+实现
+  · utils/volkeys.py
+      open_notification_access(log, delay)：按上面三条依次尝试，成功返回 True
+      （判定标准：输出里有 "Starting:" 且没有 "Error"）
+      _mark_list_unusable()：除了标记"列表不可用"和说明原因，还会起一个线程
+        _guide_nls()：
+            先打印三行说明（含"它和'允许通知'是两个不同权限"），
+            sleep 3 秒，
+            再调 open_notification_access() 把设置页弹出来，
+            最后提示"开好后 volkeys notify on 就能恢复精确自检"
+        只做一次（state['nls_guided']），不会反复打断
+  · module/system.py
+      新增命令 volkeys nls（别名 通知使用权 / access）：手动触发同一套引导
+      volkeys 面板里多一行提示
+
+实测
+  · 单独调用 open_notification_access(delay=0)：0.4 秒返回 True，设置页被拉起
+  · 引导流程（打桩不真弹）：打印顺序正确，3 秒延时生效，只触发一次；
+    再触发一次不会重复引导
+11 个相关测试全过，编译通过。
+
+
+[第五十九次：权限明明开了还报错 —— 是"服务没连上"的时序 + 我这边一次失败就永久放弃]
+用户反馈：通知使用权已经勾上了，起播还是报 API 错误。
+
+实测结论（两次验证）
+  · 现在直接跑 termux-notification-list：能正常返回（7001 字节 JSON，包含 Termux 自己的
+    ranker_group 通知），说明权限生效、服务已经连上
+  · /sdcard/termux-plugin_execution_command.log 里那条 NPE 的时间是 21:44，
+    而用户勾权限的截图是 21:59 —— 报错在授权之前/刚授权那一刻
+  · 所以"还是报错"有两层原因：
+      1) 勾上「通知使用权」那一刻，系统要把 NotificationListenerService 重新绑上来，
+         这一两秒里调用会拿到 null → NPE（Termux:API 自己还会弹错误通知）
+      2) 我们这边更糟：verify_notification() 一次失败就把 list_unreliable 置成 True
+         并且【永不重试】，于是整场播放都按"不可用"走，看起来像"权限没用"
+
+改法（utils/volkeys.py）
+  1) 短重试：一次 verify 最多打 3 次（间隔 1.5 秒）——
+     刚好覆盖"刚授权、服务还在绑定"的那一两秒
+  2) 失败不再永久放弃：标记不可用 + 退避 LIST_RETRY_SEC=600 秒，到点自动再试；
+     成功就清标记，并打一行"通知列表恢复正常，精确自检重新启用"
+  3) 新增 plugin_log_hint()：直接读 /sdcard/termux-plugin_execution_command.log 尾部，
+     认出 NullPointerException + NotificationListenerService 就翻译成人话：
+        API 那边报的是 NotificationListenerService 为 null：「通知使用权」虽然勾上了，
+        但它的服务还没连上 —— 把通知使用权里 Termux:API 的开关关一次再打开
+        （或强停一次 Termux:API）就好了。
+     （Termux 里的 `am` 其实是 termux-am 的包装，只支持部分子命令，force-stop 用不了，
+      所以只能提示用户手动操作）
+
+实测（~/agent_work/t/t_nls2.py）
+  真实调用：verify=False（列表拿得到、只是当前没在放歌所以没我们那条）—— 权限没问题
+  模拟"前两次空、第三次成功"：verify=True，调用 3 次（短重试生效）
+  连续失败：进入 599 秒退避，退避期内再问 3 次都不再调用 API（不会刷错误通知）
+  插件日志解析：能准确认出那条 NPE 并给出"关一次再打开"的指引
+12 个相关测试全过，编译通过。
+
+
+[第六十次：help 显示补齐（pl mv 被吞、set 分类少了 vol / volkeys / usb bits）]
+现象：`help pl` 里没有 `pl mv`（但 `pl help` 里有，功能也正常）；`help set` 里
+      也看不到 vol / volkeys / usb bits 这些。
+原因：`help <分类>` 打印的是【注册表里的命令清单 + 一段手写的补充说明】，
+      而 `pl mv` / `pl rm` 这些是 pl 命令的子动作、没进注册表，
+      所以只能靠 PL_HELP 那段手写文本兜住 —— 之前漏了 mv。
+      同理 set 分类的 USB_HELP 也没跟上后来加的命令。
+
+改法（module/help.py）
+  · PL_HELP 补三行：
+      pl mv <名字> -n5 1           把第 5 首移到第 1 位（负数从末尾数，-1=最后一首）
+      pl mv <名字> -n5 up|down     上移 / 下移，默认 1 位，可跟次数（up3）
+      pl mv <名字> -n5 top|bottom  置顶 / 放到末尾
+  · USB_HELP 补：
+      usb bits 24                  输出位深 16/24/32/32f（32f=灵活）
+    并新增一段「音量」：
+      vol / vol 60 / vol hw|sw
+      volkeys / pin / notify / boost / nls
+      perfect
+实测
+  help pl  → 三行 mv 都在 ✔
+  help set → 出现 usb bits、音量整段（vol / volkeys pin|notify|boost|nls / perfect）✔
+  6 个相关测试全过，编译通过。
+
+
+[第六十一次：一晚上写出 3.75GB 的 errors.log —— excepthook 没卸 + 异常风暴没限流]
+证据
+  · 截图（MT管理器）：.../audioplayer_v1.4.0/logs/ 里
+        errors.log  26-12-12 08:27  3.75G
+        session-20261210.log 2797K / session-20261211.log 7756K / session-20261212.log 81B
+  · ~/readpicture/error_head.txt / error_tail.txt（用户截的头尾）
+      head：2026-12-11 17:54 `NameError: name 'e' is not defined`（REPL 里手滑敲了个 e）
+            21:32 `_pyrepl/reader.py … TypeError: ord() expected a character, but string of length 0`
+      tail：2026-12-12 08:27:15 这一秒里 4 条
+            `_pyrepl/unix_console.py … termios.error: (5, 'I/O error')`
+            `_pyrepl/unix_console.py … OSError: [Errno 5] I/O error`
+  也就是说：这几 GB 全是【Python REPL 自己的报错】，是我们的 excepthook 替它记的。
+
+根因（两个都在我们这边）
+  1) run.py 启动时 diag.install_hooks() 把 sys.excepthook / threading.excepthook 换成了我们的，
+     但从来没有卸回去。于是在 REPL 里跑过一次播放器之后，REPL 里任何错
+     （包括手滑敲一个 'e'）都会被写进项目的 logs/errors.log。
+  2) REPL 那边一旦陷入"读一行 → 报一次 termios I/O error"的循环（终端 fd 坏了/被抢），
+     每条都带完整 traceback（几 KB），一晚上就是几个 G。
+
+改法
+  · utils/diag.py
+      · 新增 uninstall_hooks()：把 excepthook / threading.excepthook 还原成原来那两个
+      · install_hooks() 现在会先记住原钩子，且重复调用不会把"原钩子"覆盖成自己的
+      · error() 加三道闸：
+          - 同类异常（where+类型+消息前 80 字）5 秒内重复：只写前 3 条，
+            之后每 100 条写一行"（同一异常重复出现…）"
+          - errors.log 超过 8MB 滚一份 .1
+          - 单次运行最多 2000 条，超了只写一行"已超过上限"
+      · 被合并/超限的条目不再往 stderr 刷提示（否则终端也刷爆）
+  · run.py / core/engine.py：退出时（finally）调 diag.uninstall_hooks()
+  · core/engine.py 的 _dbg 也加了 2MB 滚动（audioplayer_engine.log 同样可能被循环写爆）
+
+实测（~/agent_work/t/t_errstorm.py）
+  同一异常连发 3000 次 → errors.log 只有 7.8KB / 23 块（不限流约 9MB）
+  50 条互不相同的异常 → 正常写 50 块（合并只针对"同一异常"）
+  钩子：install 后 sys.excepthook 变化，uninstall 后严格还原成原来那个
+
+各日志现在的上限一览
+  errors.log            8MB 滚动 + 同类合并 + 2000 条/次
+  session-*.log         2MB 滚动
+  usb_sink.log          4MB 滚动（每次起播前检查）+ 健康时每秒只写一行
+  audioplayer_engine.log 2MB 滚动
+8 个相关测试全过，编译通过。
+
+顺带确认：/storage/emulated/0/下载/audioplayer_v1.4.0/ 现在已经不在了（用户删掉了），
+      那是个旧副本，没有这些修复；以后要用就把 /sdcard/下载/audioplayer 复制一份。
+
+
+[第六十二次：日志熔断系统（可调窗口 + 不吞重要报错）+ 全仓日志写入点排查]
+用户要求：别的写入日志的地方还有没有死循环风险；并且要一套"写入熔断"——
+30/60 秒内相同内容不再写，但窗口要灵活、别把重要报错也吞了。
+
+一、全仓写入点排查（逐条）
+  logs/errors.log         ← diag.error()            已接熔断 errors(60s/3) + 8MB 滚动 + 限额
+  logs/session-*.log      ← diag.event()            已接熔断 events(30s/20) + 2MB 滚动
+  logs/collect-*.log      ← diag.event() 的采集副本  同上
+  logs/usb_sink.log       ← usbsink(C) 直接写        4MB 滚动（每次起播检查）
+                                                     C 侧自带限流：常态 1 行/秒、恢复 0.2s 一次、
+                                                     自愈 5s 冷却、恢复后 0.3s 抑制窗口
+  TMPDIR/audioplayer_engine.log ← engine._dbg()      已接熔断 engine(30s/30) + 2MB 滚动
+  TMPDIR/audioplayer_last.log   ← mpv stderr         每首起播覆盖写，不会累积
+  Python 侧没有"循环里 print"：3 个 while True 都是阻塞在队列/带等待的轮询
+  （wait_for_action 用 queue.get(timeout)、_await_playback_action 调它、
+    _wait_after_fuse 用阻塞 get），volkeys 三个线程都是 _stop.wait(...) 驱动
+
+二、熔断系统（utils/logguard.py）
+  Breaker(name, window=60, burst=3)：
+    key = 通道 + 位置 + 异常类型 + 消息前 80 字（内容变 = 新 key = 一定写）
+    规则：
+      · 第一次出现 → 一定写
+      · 窗口内前 burst 次 → 都写
+      · 超过 burst → 熔断 window 秒，期间同类不写
+      · 熔断结束时补写一行"（同类内容在最近 N 秒内重复 M 次，已省略）"，信息不丢
+      · window=0 → 完全不熔断
+  三个通道：errors(60s/3)、events(30s/20)、engine(30s/30)
+  errors.log 额外在 error() 里加两个维度的限额：
+      · 单次运行最多写 2000 条
+      · 单次运行最多记 300 种不同异常
+    且"新种类"优先放行 —— 同一个错刷十万次只占 1 种、几次写入，
+    之后真出现没见过的异常照样能写进去（这就是"重要报错不被吞"的保证）
+
+三、命令
+  sys-log breaker            看三个通道的窗口/连写次数/压掉多少条
+  sys-log breaker 30         把窗口改成 30 秒
+  sys-log breaker 60 5       窗口 60 秒、允许连写 5 次
+  sys-log breaker off        关掉熔断（0 = 不熔断）
+  策略存在 settings.log_breaker_window / log_breaker_burst
+
+四、实测
+  同一异常连发 3000 次 → errors.log 只有 4 块 / 1.1KB（不限流约 9MB）
+  风暴之后再抛一个全新的重要异常 → 照写（"USB 授权失败"出现在文件里）
+  250 种不同异常 → 正常写 250 种（合并只针对"同一种"）
+  熔断器单测：50 次相同内容只写 4 次；换内容立刻写；
+             冷却结束补一行"重复 46 次，已省略"；window=0 时 20 次全写
+  面板：errors 60s/3、events 30s/20、engine 30s/30 各自独立显示
+  9 个相关测试全过，编译通过
+
+五、踩到的坑（记录一下）
+  logguard 最初用 threading.Lock，而 all_stats() 会在持锁时再调 Breaker.stats()（也加锁），
+  面板一敲就自锁 —— 改成 RLock 解决。
+  另外 Breaker.refresh() 会覆盖通道专属参数（events 的 30s/20 被刷成全局 60/3），
+  现在记 _fixed 标记，只刷新"没被通道自己指定过"的参数。
+
+
+[第六十三次：熔断 + 累计计数 —— 几百万次刷屏压缩成"×3000001"这样一个整数]
+用户的想法：熔断期间不写盘，但次数要照记，最后把"相同报错发生了几百万次"
+压缩成一个七八位的整数写进日志 —— 既防刷屏，又不丢信息。
+
+实现（utils/logguard.py）
+  每条 key 的状态从 4 项扩到 5 项：[首次时间, 本窗口计数, 熔断到何时,
+  本窗口压掉的条数, 累计次数]
+  · 每次 check() 先把"累计次数"+1（无论写不写）
+  · 熔断期间：不写盘，只加计数
+  · 熔断结束（下一次放行时）写一行：
+        （同类内容本窗口 112187 次、累计 112191 次，已省略；下一次汇总在 60 秒后）
+  · 新增 drain()：把"压着还没写出来的计数"整理成一行
+        （进程退出汇总）uncaught | OSError | [Errno 5] I/O error → 累计 3000001 次（本窗口省略 2999997 条）
+  · 新增 top(n)：累计次数最多的几类，给面板看"到底谁在刷"
+  · diag.flush_breakers()：进程退出时把三通道的计数统一落盘
+    （run.py / core/engine.py 的 finally 都会调，在卸钩子之前）
+
+实测
+  · 同一异常连发 300 万次
+        errors.log 最终 1.4 KB，最后一行：
+        [errors] （进程退出汇总）uncaught | OSError | [Errno 5] I/O error
+                 → 累计 3000001 次（本窗口省略 2999997 条）
+        不熔断的话这是几 GB
+  · 持续刷 3 秒（窗口临时调成 1 秒，共 338565 次）→ 文件 2.9 KB，
+    每秒留两行：一次"已出现 3 次，接下来 1 秒不再写"，一次
+    "本窗口 112187 次、累计 112191 次…"（累计数跨窗口持续增长）
+  · sys-log breaker 面板新增"刷得最凶：<内容> → 累计 N 次"
+  · 8 个相关测试全过，编译通过
+
+一句话总结现在的行为
+  第 1~3 次：正常写（带完整栈）
+  之后：安静，但每次都在计数
+  每个窗口结束：写一行"本窗口 N 次 + 累计 M 次"
+  进程退出：再补一行总账，保证"发生了多少"永远有据可查
+
+
+[第六十四次：usb_sink.log 三招压缩（详细级别 / 相同行合并 / gzip 滚动），实测 13 倍]
+用户的疑问：usb_sink.log 产生还是太快，有没有"尽量不丢信息"的压缩办法。
+
+先量化（按日志实测）
+  · 这次统计的旧文件 1058 KB / 12900 行 / 3884 条 [状态]，状态行平均 97 字节
+  · 旧的"每秒三行详细版"≈ 200+ B/s ≈ 700 KB/小时
+  · 现在这三招叠起来：健康时 5 秒一行（约 78 B）≈ 56 KB/小时，一晚上 8 小时 ≈ 0.45 MB
+
+三招（都已实现）
+  1) 详细级别（sys-log sink 0|1|2，存在 settings.usb_log_level，传给 USBSINK_VERBOSE）
+       0 = 只在异常/恢复/自愈时写（挂机最省）
+       1 = 默认：健康时每 5 秒一行，异常时仍每秒三行（不影响排障）
+       2 = 调试：每秒都写（旧行为）
+  2) 相同行合并（C 侧）
+       状态行先量化（MB 一位小数 / fps 取整 / 提前量取整 / dBFS 一位），
+       生成到缓冲区后与上一行比较：完全一样就不写，只+1 计数；等下一次内容变化时
+       输出新行并附一句"（上一条相同内容又重复 N 次）" —— 信息不丢，行数大幅下降
+  3) 2MB 自动 gzip 滚动（usbdac.pack_log）
+       以前只是改名成 .1（还是 4MB 原样躺着）；现在压成 .1.gz，只留最近一份
+       实测：1058.8 KB → 79.3 KB，压缩 13.4 倍
+
+命令
+  sys-log sink            看当前大小 / 压缩存档 / 详细级别
+  sys-log sink 0|1|2      改详细级别（下一首生效）
+  sys-log sink pack       立刻把当前日志压成 .1.gz
+
+信息损失评估（这套策略下丢的是什么）
+  · 丢的只有"没变化的心跳频率"：状态从每秒一条变成每 5 秒一条
+  · 不丢：每首歌的起播头、参数、音量变化、[警告]/[恢复]/[自愈]/[收尾]/[看门狗]，
+          以及所有异常（异常时立刻回到每秒三行详细版）
+  · 存档压缩是无损的：gzip 解压后和原文一模一样
+
+实测/验证
+  · 压缩：1058.8 KB → 79.3 KB（13.4 倍），当前日志截断继续写
+  · sys-log sink 面板/切换级别都正常
+  · arm64 重新编译通过（含 --verbose / USBSINK_VERBOSE），-Wall 无警告
+  · 详细级别默认 1，测试没有往设置里留垃圾
+
+如果还想更省（没做，供参考）
+  · 每分钟聚合一行（min/max/avg 的 fps、提前量）—— 省 12 倍但会丢秒级细节
+  · 按曲目切文件、只留最近 N 首 —— 省空间但丢历史
+  · 改成 CSV/二进制记录 —— 省 30~50%，但人眼不好读，排障时还得转回来
+
+
+[第六十五次：日志归档 —— 超过 3 天的日志按"天"整理成摘要（只留事件 + 时间段 + 次数）]
+用户要求：再加一层压缩 —— 超过三天的日志，用"截断算法"按 int(day) 归档，
+不要每来一条就归档一次；归档时只保留日常信息和时间戳，重复内容只留时间段，
+丢掉所有正常内容；被归档的内容从原文件里删掉（不是清空整个文件）。
+
+实现（utils/logarch.py）
+  · 按天切分：day = int(时间戳 / 86400)；只有 day < 今天-保留天数 的内容才归档
+  · 每天最多跑一次：logs/archive/.state.json 里记 last_run_day，
+    启动时 archive_once() 先比较，同一天直接跳过（就是用户说的"用 int(day) 计算"）
+  · 归档规则：
+      - 只有命中"事件关键词"的行才留：错误/失败/异常/恢复/自愈/警告/[收尾]/
+        [看门狗]/Traceback/timeout/busy/no such device …
+      - 其余（[状态] 心跳、正常事件）直接丢弃，只统计条数
+      - 相同内容合并成一条：`首次时间 ~ 末次时间  ×次数  内容`
+      - 每天一个摘要文件：logs/archive/digest-YYYYMMDD.log，开头写
+        `## 来源 xxx.log：归档 N 行，丢弃正常内容 M 行`
+  · 原文件处理：把归档掉的行删掉、保留还没到期的行（写 .tmp 再原子替换）
+  · 时间戳继承：usb_sink.log 里没有日期，只有每首歌起播头的 HH:MM:SS ——
+    没有时间戳的行沿用上一条带时间戳的，摘要里的时间段才有意义
+  · 摘要文件 >=256KB 时再 gzip 一次（一般用不上，摘要本身很小）
+  · 重写文件后调用 diag.reopen_session()：否则我们那个 append 句柄还指着
+    被换掉的 inode，整理之后写的事件会"凭空消失"（这个坑必须堵）
+
+命令
+  sys-log archive            看归档目录 / 上次整理 / 摘要文件列表 / 保留天数
+  sys-log archive now        立刻整理一次
+  sys-log archive days 5     改成保留 5 天（存 settings.log_keep_days）
+
+实测（~/agent_work/t/t_arch.py，造 5 天前的数据）
+  归档前：session-5days.log 14.5KB + usb_sink.log 37.5KB
+  归档后：
+      session-5days.log  剩 5 行（今天的）0.2KB
+      usb_sink.log       剩 0 行
+      archive/digest-20261207.log 0.5KB，内容：
+          ## 来源 usb_sink.log：归档 509 行，丢弃正常内容 501 行
+          2026-12-07 13:41:15 ~ 13:41:15  x7  [恢复] 提交 URB 失败 → 重新认领接口 + 激活 alt 3
+          2026-12-07 13:41:15  [收尾] 接口 0 重新绑定失败(No such device)
+          ## 来源 session-5days.log：归档 343 行，丢弃正常内容 303 行
+          2026-12-07 21:00:00 ~ 21:39:00  x40  [error] uncaught USB 断开
+  同一天再调用 → "今天已经整理过了"（不重复归档）
+  真启动一次：没有超过 3 天的内容 → 静默通过
+  9 个相关测试全过，编译通过
+
+三层日志策略现在是
+  1) 内存里：日志熔断 + 累计计数（几百万次 → 一个整数）
+  2) 磁盘上：心跳降频 + 相同行合并 + 2MB 自动 gzip（13 倍）
+  3) 时间上：超过 N 天按天整理成摘要（心跳全丢、事件留时间段和次数）
+
+
+[第六十六次：通知音量不同步（vol 改了不刷新 / 按钮先跳回旧值）+ 狂点排队十几秒]
+用户描述的现象
+  1) 通知显示 60%，敲 vol 50 → 音量实时变成 50%，但通知还显示 60%
+  2) 再按通知上的音量按钮 → 音量先跳回 60%，再在 60 基础上加减
+  3) 狂点几十下音量按钮 → 音量延迟十几秒才追上
+
+原因
+  1) 桥里"当前音量"存在 state['applied']，而 `vol 50` 走的是 cmd_vol：
+     它直接调 player.set_volume() + 写设置，只调了 br.update_notification(pct)，
+     【没有更新 state['applied']】→ 通知文本显示 50，但 state 还是 60。
+     下一次刷新（2 秒 tick 或别的触发）用 state 渲染，就又变回 60 了。
+  2) 按音量按钮时 `_handle_btn('vol±2')` 取的正是 state['applied']=60 →
+     于是 50 先跳回 58/62（用户看到的"先跳回旧值"）。
+  3) 每按一下按钮都会：apply_pct → write_system → 起一次 termux-volume（约 400ms）。
+     狂点 30 下 = 30 次串行 400ms ≈ 12 秒，这就是"延迟十几秒"的根源。
+
+改法（utils/volkeys.py + module/system.py）
+  · 新增 current_pct()：以【播放器设置里的真实值】(get_fn) 为准，顺带同步 state；
+    build_content() 默认音量、以及按钮的加减基准都用它
+  · 新增 note_applied(pct)：cmd_vol 改完音量后调用 → 状态和通知立刻同步
+    （module/system.py 里 vol 命令尾部：write_system(pct) 之后接 note_applied(pct)）
+  · 连点合并：按钮不再立即应用，而是把 ±2 累加到 state['vol_pending']，
+    由 _fifo_loop 每 150ms tick 调用 flush_volume() 统一应用一次；
+    写系统音量（400ms 的重操作）另有 SYSWRITE_GAP=0.4 秒防抖，
+    欠着的写请求在下个 tick 补上，绝不逐条串行
+  · 狂点保护：单个合并窗口内最多走 MAX_STEP_PER_FLUSH=20 个百分点（=点 10 下），
+    超出的部分丢弃并计数（'狂点截断 N 次'），避免一下从 50 跳到 100
+  · 过期丢弃（用户要的规则）：按钮动作改成写 `"$(date +%s) 命令"`，
+    桥解析时间戳，超过 STALE_SEC=2 秒还没被处理就直接丢，计入"过期丢弃 N 次"
+
+实测（~/agent_work/t/t_volsync.py）
+  1) vol 改到 50 + note_applied → state=50、通知文本"音量 50%" ✔
+  2) 之后按 +2% → 52（不再跳回 60）✔
+  3) 狂点 40 次 +2% → 只应用一次，pending 被截到 +20 → 70%（不是 100）✔
+  4) 写一条"3 秒前"的过期信号 + 一条新鲜的 → 过期的被丢弃（stale_dropped=1），
+     只 +2 → 52 ✔
+  另外验过按钮动作字符串：dash 里 `echo "$(date +%s) vol+2" >> file` 能正确落成
+  "1797051403 vol+2"，桥解析出 ts 并判定新鲜度
+  11 个相关测试全过，编译通过
+
+
+[第六十七次：自定义歌单加设备校验（和 scan_cache 同一套身份）+ 重写 .gitignore/.gitattributes]
+用户提的问题：歌单数据一迁移，切过去直接"文件找不到"，因为歌单里存的是绝对路径，
+      换设备 / 换 SD 卡路径全对不上。解决方法参考 scan_cache 的分平台/设备分组。
+      顺手把 .gitignore / .gitattributes 按现在的目录结构重写。
+
+一、playlists.json 升级成 v2（按设备分组）
+  结构
+    {
+      "version": 2,
+      "caches": {
+        "android-termux::vivo|V2020CA|PD2020": {
+          "created": "...", "updated": "...",
+          "playlists": { "歌单名": {"created": "...", "tracks": [路径...]} }
+        },
+        "unknown::imported": { ... 迁移过来的旧数据 ... }
+      },
+      "legacy": { ... }     # 升级前的原始结构留档
+    }
+  · 设备键和 scan_cache 完全一致（platform::厂商|型号|device），复用 scancache.device_identity()
+  · 迁移判断：旧格式（平面 dict）读进来时看"曲目在本机存在多少"
+        大部分存在（>=60%）→ 认为就是本机的，挂到当前设备键下
+        基本都不存在        → 挂到 unknown::imported，界面标成"其他设备的歌单"
+    这样迁移过来既不会一进去就报错，也不会被当成本机歌单清空
+  · load_all() 只返回当前设备的歌单；include_others=True 才能看到全部
+  · save_all() 只改当前设备那一组，别的设备的数据原样保留
+
+二、界面/交互
+  · pl 列表：本机歌单之后多一段「其他设备上的歌单（路径多半对不上，不能直接用）」
+        1) unknown::imported   1 个歌单 / 1 首（本机存在 0%）
+        用 pl import 1 把它们导入到本机（自动跳过找不到的曲目）
+  · pl import [序号] [名字]：把别的设备的歌单复制到本机（只留本机存在的曲目）
+  · 切换歌单前校验（missing_count）：
+        全丢 → 拒绝并说明"多半是迁移过来的，路径对不上"，给出 pl show / pl import 两条路
+        部分丢 → 提示"有 N/M 首找不到，已自动跳过"
+  · get_tracks() 安全阀：如果一条都不存在，就【不落盘清理】（否则一进去就把歌单清空）
+  · pl help 补上 import 和"按设备分组"的说明
+
+三、.gitignore / .gitattributes 重写（适配现在的结构）
+  .gitignore
+    · 运行期：__pycache__ / *.pyc / *.pyo / *.pyd
+    · 用户数据：user_data/ + 老位置的那些 json（防手滑提交）
+    · 日志：logs/、*.log、*.log.*.gz、*.gz、*.zip、*.tar.gz、report-*.zip
+    · 临时：*.tmp / *.bak / *.orig / *~ / .local/ / audioplayer_usb/
+    · 编辑器：.DS_Store / Thumbs.db / .idea/ / .vscode/ / *.swp
+    · 例外：bin/**/usbsink、usbprobe、usbsink-launch、tools/*.c|h|sh、docs/** 保留
+  .gitattributes
+    · * text=auto eol=lf，并按类型细分（.py/.c/.h/.json/.md/.txt/.sh）
+    · bin/**、*.so*、*.o、*.a、*.apk、*.dex、图片、压缩包 一律 binary
+    · diff 语言识别（python/cpp/json/markdown/shell）
+    · export-ignore：logs/、user_data/、__pycache__/、*.pyc（发布包不带噪音）
+
+四、实测（~/agent_work/t/t_plgroup.py，造"别的设备"的旧格式歌单）
+  1) 读入旧数据 → 当前设备歌单为空，数据进了 unknown::imported（本机存在 0%）
+  2) 尝试 get_tracks → 返回空，但【文件里那两条路径还在】（没被清空）
+  3) 在本机新建歌单 → 落在当前设备键下，names() 只列本机的
+  4) pl import 1 → 导入 1 个歌单（找不到的曲目自动跳过）
+  pl / pl import 面板输出正常；8 个相关测试全过，编译通过
+
+
+[第六十八次：把小米手机（M2006C3LC/dandelion）的旧歌单按新结构贴进来 + 路径按文件名找回]
+用户给的存档：/sdcard/蓝牙/playlists.json —— 里面是小米那台（M2006C3LC / dandelion）的歌单，
+      旧平面格式，一条 "phigros chapter 9"（14 首），路径全是
+      /sdcard/Music/互传/music/... ，在这台机器上一条都不存在。
+
+贴进来的做法
+  1) 设备标识不是瞎写的：/sdcard/蓝牙/scan_cache.json 里记着那台机器的
+     {"platform":"android-termux","manufacturer":"Xiaomi","model":"M2006C3LC",
+      "device":"dandelion"} → 用和本机同一套格式生成键：
+        android-termux::Xiaomi|M2006C3LC|dandelion
+  2) 把旧平面格式转成 v2 的 caches 分组塞进 user_data/playlists.json，
+     并在该组上标 source=从 /sdcard/蓝牙/playlists.json 导入；
+     已有的分组/歌单不覆盖（同名冲突会跳过并提示）
+  3) 结果：
+        version: 2
+        分组 android-termux::Xiaomi|M2006C3LC|dandelion
+          歌单 phigros chapter 9  14 首
+        分组 android-termux::vivo|V2020CA|PD2020（本机）
+          歌单 phigros chapter 9  14 首  imported_from=小米那台
+
+新功能：路径按文件名找回（这才是本次真正解决问题的部分）
+  · utils/playlists.py 新增 local_index()：本机"文件名 → 路径"索引
+      （先用扫描缓存，再扫 /sdcard/下载、/sdcard/qqmusic、/sdcard/我的文件、/sdcard/Music）
+  · relocate_tracks(tracks, index)：原路径不存在就按文件名找回，
+    返回 (新列表, 找回数量, 确实找不到的数量)
+  · import_from() 改用 relocate_tracks，并返回 (歌单数, 找回数, 缺失数)
+  · 命令提示同步更新：
+        pl 列表里写"用 pl import 1 导入：路径对不上时会【按文件名找回】"
+        pl import 1 会先提示"正在按文件名匹配…"，完成后报
+            ✔ 已导入 1 个歌单到本机
+              其中 14 首：原路径不存在，按文件名找回了
+
+实测
+  · 小米那份 14 首，原路径存在 0%，按文件名 14/14 全部找回
+    （分别落在 /sdcard/qqmusic/song 和 /sdcard/下载/iMusic/... 下）
+  · pl / pl import 1 输出正常；导入后本机歌单可播 14 首
+  · 4 个相关测试全过，编译通过
+
+
+[第六十九次：两台设备的歌单彻底隔离（可同名），导入不再改名]
+用户的要求：两台设备的歌单要隔离，允许重名；判冲突时先看设备标签、再看本设备内有没有同名，
+      两台互不干扰。
+
+改动
+  1) 命名/查找全部按设备范围（utils/playlists.py）
+       find_existing(name, device_key=None)  不给就在当前设备里找
+       get_tracks(name, prune=True, device_key=None)
+           · 不给 = 当前设备（原有行为，含"文件没了自动清理"）
+           · 给了 = 那台设备的歌单，只读不落盘，并按文件名把路径对回本机
+       load_all() 本来就只返回当前设备，save_all() 只写当前设备 —— 天然隔离
+  2) 导入不再改名（原来撞名会变成「xxx（导入）」）
+       import_from() 遇到本机已有同名：
+           · 不改名、不覆盖，记为 conflicts 返回
+           · 提示"这些歌单本机已经有同名的一份，没有覆盖（两台可以同名共存）"
+           · 并给出"想直接听那台那份：pl play 1:歌单名"
+  3) 直接播另一台设备的歌单（不需要复制）
+       pl play 1:歌单名     → 按文件名把曲目对回本机，返回 ('play_tracks', [...], 标签)
+       core/engine.py 新增 play_tracks 动作：直接把这批曲目当成播放列表切过去
+       （顺带修了 pl play <带空格的名字> 只取第一个词的老问题：现在整行都算名字）
+  4) pl 列表更清楚
+       其他设备上的歌单（和本机完全隔离，可以同名共存）:
+         [1] Xiaomi|M2006C3LC|dandelion —— 1 个歌单 / 14 首（原路径存在 0%）
+              · phigros chapter 9 (14 首)
+         直接播那台某一份：pl play 1:歌单名   （路径会按文件名找回）
+         复制到本机      ：pl import 1 [歌单名] （同名的不会覆盖）
+
+实测（~/agent_work/t/t_pliso.py / t_pliso2.py）
+  · 两台各有一个「同名歌单」：
+        本机 → /sdcard/qqmusic/song/Chronologika.ogg
+        小米 → /sdcard/Music/互传/music/Chronologika.ogg（按文件名也找回成本机那条）
+  · 导入时：新增 0、冲突 ['同名歌单']，本机组仍是自己的那份（路径没被覆盖），
+    小米组原样保留 —— 两份同名并存，互不干扰
+  · pl play 1:phigros chapter 9 → 返回 play_tracks（14 首可用，设备 Xiaomi|…）
+  · 5 个相关测试全过，编译通过
+
+
+[第七十次：确认两台设备的歌单是否真隔离 + 新增 pl other on|off 显示开关]
+用户问：这两台确定完全隔离吗？另一台设备上看得到这台上的歌单吗？
+
+实测回答（~/agent_work/t/t_pliso3.py，把 current_key 切成两台分别跑一遍）
+  · 站在 vivo 看：我的歌单 ['phigros chapter 9']；其他设备 [Xiaomi…, 1 个]
+  · 站在 Xiaomi 看：我的歌单 ['phigros chapter 9']（它自己那份）；其他设备 [vivo…, 1 个]
+  · 在 Xiaomi 上删『phigros chapter 9』→ vivo 那份仍在、14 首、内容完全没变（before == after）
+  · 在 Xiaomi 上新建同名『phigros chapter 9』→ vivo 组仍是 14 首，Xiaomi 组是自己的 0 首
+  结论：数据层面完全隔离（各写各的分组，删/改/建都碰不到对方），
+        只有"其他设备的歌单"这一栏是只读展示（名字 + 数量），这是为了迁移方便。
+
+新增显示开关（因为"看不到"有两种理解）
+  pl other off    列表里只显示本机的歌单，其他设备那一栏彻底不出现
+  pl other on     恢复显示（只读，仍然碰不到数据）
+  pl other        查看当前是"显示"还是"隐藏"
+  · 存在 settings.pl_show_other（默认显示）
+  · 隐藏之后 pl import 仍然可用（会提示"你关掉了显示，但导入不受影响"）
+
+实测
+  pl other off → 列表只剩「默认 + 本机的 phigros chapter 9」，其他设备那栏不见了
+  pl other on  → 又出现 [1] Xiaomi|M2006C3LC|dandelion（1 个歌单 / 14 首）
+  7 个相关测试全过，编译通过
+
+小结（给用户的一句话）
+  数据永远隔离；要不要连"其他设备有歌单"这件事都看不见，由 pl other off 决定。
+
+
+[第七十一次：新增 find 搜索；ls 支持 -nN（附近 N 首）]
+用户要求
+  · find <歌单名> <关键字>（不填歌单名 = 搜当前歌单），结果格式和 ls 一样：[序号] 文件名
+  · 纯数字关键字按"第 N 首"处理（用户举的例子：搜默认歌单第 15 首 或 搜"在银河中孤独摇摆"）
+  · 只支持反斜杠转义（不用引号）
+  · ls 新增 -n<数字>：显示附近 N 首；ls -all 照旧
+
+实现（module/playlist.py）
+  1) _near_count(args)：解析 `-nN` / `-n N`，返回总条数 N
+     ls 里：lo/hi 让"当前这首"尽量居中（前面不够就从后面补），
+     老的 `ls 10`（不带 -n）仍然是"上下各 10 首"的半径语义，行为不变
+  2) cmd_find（别名 fd / 搜索，group=basic，所以顶层直接能用）
+     · 第一个词如果是已存在的歌单名（或 默认/default/当前）→ 当作歌单名，
+       剩下的整体当关键字；否则整行都是关键字、搜当前歌单
+     · 纯数字关键字 = 按序号查那一首（find 15 → 只显示第 15 首）
+     · 其余按文件名做不区分大小写的子串匹配
+     · 输出跟 ls 一模一样：` ▶ [ 15] 文件名`（▶ 标记正在播的那首）
+     · 最多列 50 条，超出提示"关键字再精确一点"
+     · 末尾提示"序号可以直接 switch -n<序号> 跳转"
+     · 自定义歌单会按设备隔离规则取（本机那份；空/全丢会明确说原因）
+  3) 反斜杠转义沿用 dispatch 的 split_args：`find my\ list 15`
+     → args = ['my list', '15']，正好对上"歌单名带空格"的用法
+  4) 帮助文本同步：
+       ls [N] / ls -nN / ls -all : 查看播放列表（-nN=附近N首，-all=全部）
+       find <歌单名> <关键字> : 在歌单里搜（不填就搜当前歌单，纯数字按序号）
+
+实测（~/agent_work/t/t_find.py，5 首假数据 + 1 个真歌单）
+  ls -n3 / ls -n 3 → 当前第 3 首居中，显示 2/3/4 三首，前后各标"...还有 N 首"
+  ls 2（老写法）    → 上下各 2 首，共 5 首（行为没变）
+  find 在银河       → [1] 在银河中孤独摇摆.mp3 / [4] 在银河中孤独摇摆（伴奏）.mp3
+  find 3            → ▶ [3] Chronologika.ogg（纯数字按序号）
+  find 默认 在银河  → 同上两条
+  find 不存在关键字 → 明确说没搜到 + 给出提示
+  find my\ list 2   → 在自定义歌单里按序号找到第 2 首（▶ 标记正确）
+  find（无参数）    → 打印用法
+  5 个相关测试全过，编译通过，空目录启动冒烟正常
+
+
+[第七十二次：静置时"[音量] 7%（来自音量键）"疯狂刷屏 —— 15 格与 50 刻度换算的 ±1% 来回抖]
+图里看到：播放列表下面一屏全是重复的
+    [音量] 7%（来自音量键）
+    [音量] 7%（来自音量键）
+    …（几十行）
+
+原因（换算误差被当成"用户按键"）
+  · 系统 STREAM_MUSIC 是 15 格，一格 6.67%；我们是 50 刻度，一格 2%
+  · 系统 1/15 → 换算成 7%；而我们写设置时 7% → volume_step=round(7/2)=4 → 读回来是 8%
+  · 轮询每 0.6 秒比一次 |pct - applied|：
+      7% 应用后，current_pct() 从设置读到 8% → 下一次比 |7-8| = 1 → 又应用一次 7% …
+    于是 7%→8%→7% 无限来回，每轮都打印一行 —— 这就是刷屏。
+
+改法（utils/volkeys.py）
+  1) 绝对值分支加两道闸：
+       · sys_applied：记住"这一格系统音量已经处理过"，同一格不重复应用
+       · 容差 2%：系统一格折成我们的刻度会差 1%，容差内不动
+  2) current_pct() 不再无脑采纳外部值：只有"还没有值"或"差 >= 2%"才采纳，
+     避免把刚应用的 7% 又按设置里的 8% 改回去
+  3) apply_pct 的日志：只在"数值真的变了"时打，并且限速 1 秒一次；
+     同值重复只计数（状态行显示"同值跳过 N 次"）
+  4) 空闲（没在播放）时全程静默：apply_pct(..., quiet=True)，
+     数值照样记住（下次播放用），但不再刷屏
+
+实测（~/agent_work/t/t_volflood.py，模拟 15 格 ↔ 50 刻度换算）
+  · 系统一直 1/15，轮询 60 次 → 只打印 1 行（原来是 60 行）
+  · 系统在 1/15 与 2/15 之间来回跳 40 次 → 只打印 1 行
+  · 连续 30 次"应用同一个值" → 打印 1 行
+  · 空闲 quiet=True 应用 20 次 → 打印 0 行；播放中 20 次 → 1 行
+  7 个相关测试全过，编译通过
+
+
+[第七十三次：播放模式持久化 / 扫不到文件不再退出 / 通知授权只引导一次 / 两个新开关]
+用户提了四件事，逐个落地。
+
+一、播放模式（play 分支的顺序/单曲/列表/随机）记进设置，下次启动照旧
+  · module/playback.py：_set_play_mode / cmd_loop / cmd_list_loop / cmd_random
+    都会 _save_play_mode() → settings.play_mode
+  · 新增 restore_play_mode(ctx)：启动时读回来（core/engine.py 里创建 ctx 后调用，
+    非"顺序"会打一行"[播放模式] 沿用上次：xx"）
+  · 实测：设随机 → 落盘"随机"；新会话 restore 得到随机；设列表 → 再开是列表；
+    最后复原为"顺序"
+
+二、扫不到文件不再退出（启动扫描 / sys 分类扫描都算）
+  · start_playback：原来 `if not files: print(no_audio); return`，
+    现在改为进入 _empty_library_wait()：不退出，等用户指令
+        sys-rescan / rescan <目录> [-r]   重新扫描（扫到就直接进入播放）
+        ls / status / info / help        照常可用（空列表会自己提示）
+        quit                             退出
+    空库时放宽：裸敲 rescan / rs / refresh / prune 会自动补成 sys-xxx
+  · 空库模式的 ctx（_EmptyCtx）把常见字段都填好，命令不会因为 ctx.files 为空而崩
+  · 播放中 rescan / refresh 若失败或扫空：以前 break（=退出播放器），
+    现在提示"先不退出，可以再扫或 quit"，继续留在循环里
+  · 实测（空目录真启动）：输出"未找到任何音频文件"后继续待命，
+    敲 ls →（播放列表为空），quit 才退出；空库下依次敲 ls/status/info/next/find/help 都不崩
+
+三、通知使用权引导只做一次（持久化）
+  · 原来用 self.state['nls_guided']（每进程一次），现在记 settings.volkeys_nls_guided
+  · 第一次没权限：打印说明 + 3 秒后自动弹设置页；
+    之后无论是否授权都【不再自动跳转】，只提示"想再打开就输入 volkeys nls"
+  · 手动入口：volkeys nls（别名 通知使用权页 / authorize）
+
+四、两个开关
+  · volkeys notifyvol on|off（别名 通知音量 / volbtn）
+      控制通知里"音量 -2%/+2%"那一页是否出现（本来就只在独占时才有这一页）
+  · volkeys access on|off（别名 通知权限 / nlsperm）
+      关掉后完全不调用 termux-notification-list：
+      · 没授权也不会再弹 Termux:API 的 NPE 错误通知
+      · 通知常驻退化为"每 5 分钟盲补发一次"
+  · volkeys 面板里两行都会显示当前状态
+
+实测
+  · 三个 volkeys 开关切换都正常（面板/提示/落盘都对）
+  · 空库待命：rescan 两次（第一次空、第二次扫到 1 首）→ 正常返回并继续启动
+  · 10 个相关测试全过，编译通过，空目录真启动冒烟正常
+
+
+[第七十四次：独占时与系统音量条解耦 + 清理输入缓存（切歌/打印期间敲的字不再乱入）]
+一、独占模式的音量：跟系统音量条彻底解耦
+  现象：独占时拖系统媒体音量条不生效；但一切歌，音量突然变成系统音量条那个值。
+  原因（实测确认）：
+    · 独占输出绕过系统混音器，系统音量条对我们其实不起作用
+    · 但我们的轮询把它当"旋钮"处理：读到变化就 apply_pct →
+      此时若 _usb_exclusive_live() 判成 False（或走的存储分支），
+      值只被写进设置、没下发到正在跑的 usbsink
+    · 下一首起播按设置重新下发 → 就是"切歌瞬间跳到系统音量条的音量"
+  按用户意见改：独占时干脆不看系统音量条。
+    · _poll_loop 的独占分支改成：只记录系统音量用于显示，不再应用、不再回中写回
+    · 只提示一次："独占模式：音量与系统音量条解耦（请用通知按钮或 vol 命令）"
+    · 非独占策略完全不变（仍然是跟随系统 15 格，音量键照常可用）
+  实测：独占时系统音量从 10 拖到 4 → 播放器改动 0 次、也不回写系统音量；
+        非独占同样操作 → 正常跟随（改成 27%）
+
+二、清理输入缓存
+  现象：自然切歌、打印音频信息那段时间敲的字符会攒着，
+        下次回车整段吐出来，把本来正确的命令顶掉。
+  改法（core/engine.py）
+    · 新增 _discard_pending_input(why)：flush_input() + clear_queue()，并写一条 _dbg
+    · dispatch 加计时：单条命令输出超过 LONG_OUTPUT_SEC(0.6s) 就清一次
+      （ls -all / find / 扫描这类长输出最常见）
+    · 起播打印完毕（音频信息 + 独占提示打完）立刻清一次，再进入等待输入
+    · 短命令不清 —— 否则会把用户"提前敲好的下一条命令"也吃掉
+  实测（~/agent_work/t/t_inputflush.py）
+    0.7 秒的长输出 → flush 1 次、clear 1 次 ✔
+    status 这种短命令 → 0 次（不会误吃下一条）✔
+    _discard_pending_input 单独调用 → 各 1 次 ✔
+  10 个相关测试全过，编译通过，空目录启动冒烟正常
+
+
+[第七十五次：多端兼容体检（Windows / 桌面 Linux / macOS）—— 修了 7 处会真炸的地方]
+做了两件事：① 静态扫全仓 28 个 .py 里的平台专属 API；② 逐个 import + 模拟降级跑一遍。
+结论：主体的播放/扫描/歌单/日志都能跨平台；只有"USB 独占"和"通知栏控制"是有平台前提的功能。
+
+一、会真炸、这次修掉的
+  1) 读输入的 select（core/engine.py _readline_ui）
+       Windows 的 select() 只支持 socket，对 sys.stdin 会抛 OSError。
+       原来 except 里直接 break → 读线程当场退出，等于"完全不能输入"。
+       现在降级成阻塞 readline（关 UI 时靠 EOF 收手）。
+       实测：把 select 打桩成抛 OSError 后仍能正常读到一行。
+  2) Windows 控制台编码（GBK/cp936）
+       打印 🎧 ♬ 这类字符会 UnicodeEncodeError，直接把播放器打断。
+       新增 _fix_windows_encoding()：仅在 win32 上把 stdout/stderr 切成 utf-8 + replace。
+  3) 临时目录硬编码（/tmp、/data/data/com.termux/files/usr/tmp）
+       Windows 上这两个路径不存在 → engine 日志、mpv IPC socket、mpv 错误日志、
+       usbsink 的 ctl FIFO / pid 文件、volkeys 的命令文件全都写不进去（异常还被吞）。
+       新增 utils/paths.tmpdir()（TMPDIR → tempfile.gettempdir()），上述 6 处全部改用它。
+  4) pkill / pgrep 没有存在性判断
+       volkeys 清残留、usbdac 清 termux-api 客户端、usb cleanup 都直接跑 pkill/pgrep，
+       Windows 上会 FileNotFoundError。现在一律先 shutil.which() 判断。
+  5) 打开「通知使用权」页面（am / termux-am）
+       只在 Android 有意义。现在先 which('am') / which('termux-am')，没有就直接返回 False。
+  6) termux-usb 缺失时仍去跑命令（usbdac.list_devices）
+       加了 HAS_TERMUX_USB 短路，非 Android 直接返回空列表，不再触发异常。
+  7) compat_check 的检查项过期
+       progress.json 还在查老路径；补了「临时目录 / 控制台编码 / 歌单分组」三项，
+       现在读的是 user_data/ 下的。
+
+二、本来就做好、这次确认没问题的
+  · termios 用 try/except ImportError 包着；flush_input 在 Windows 走 msvcrt.kbhit
+  · SIGUSR1/2、SIGSTOP/CONT 一律 getattr(signal, ..., None)，Windows 上为 None，
+    pause/resume 返回 False 而不是抛异常（compat_check 里那条模拟一直是通过的）
+  · os.mkfifo 只在 HAS_MKFIFO 时才用；没有就走"软件音量"
+  · os.statvfs 包在 try 里（Windows 会抛 AttributeError → 跳过）
+  · os.killpg/os.getpgid 包在 try 里，失败退回 p.kill()
+  · Popen(start_new_session=True) 在 Windows 是被忽略的参数，不会崩
+  · mpv 参数按平台分流（WASAPI / ALSA / AudioTrack），compat_check 里两条模拟都过
+  · 路径统一走 paths（user_data/ logs/），Windows 上用 os.path.join 拼，没有 / 硬拼
+  · .gitattributes 强制 LF，Windows 检出不会把 .sh 变成 CRLF 导致 Termux 报 bad interpreter
+
+三、仍然有平台前提（不是 bug，是设计）
+  · USB 独占输出（usbfs/usbsink）：只有 Android + termux-usb 能跑；
+    Windows/桌面 Linux 走 mpv 的 WASAPI/ALSA 独占
+  · 通知栏控制（音量键桥/通知按钮/歌名显示）：依赖 Termux:API，桌面平台不会启动
+    （_start_volbridge 里先 which('termux-volume')，没有就返回 None）
+  · 硬件音量（UAC2 Feature Unit）：需要设备支持；不支持就自动回落软件音量
+  · 日志归档 gzip、歌单设备分组、扫描缓存都是纯 Python，跨平台一致
+
+四、实测
+  · 27 个模块逐个 import：全部成功
+  · compat_check：三平台共存（含"无 termux-usb / 无 mkfifo / 无 SIGUSR1/2 / 残留路径 /
+    ALSA / WASAPI / 无拓扑缓存"七条降级模拟）
+  · 模拟 Windows 的 select 失败：输入仍可用；关 UI 后立刻返回 None
+  · 空目录启动冒烟正常
+
+
+[第七十六次：help 是否覆盖所有指令 —— 体检结果 + 补齐 6 处子命令]
+做法：写了两层体检脚本
+  · audit_help.py    对 32 个主命令逐个查"名字有没有在任何 help 输出里出现"
+  · audit_help2.py   再从源码里抠出每个命令的 sub in (...)/sub == '...'，
+                     逐个查 help 里有没有提（这才是真会漏的地方）
+
+结论（修之前）
+  · 主命令：0 个漏 —— help all 里 32 个主名全都有，四个分类也都点到
+  · 子命令漏了这些（都是后来陆续加的，help 没跟上）：
+      cmd_audio   : ao / resample（另外 audiotrack / latency 是别名）
+      cmd_log     : breaker / sink / archive（dir 是 open 的别名）
+      cmd_volkeys : notifyvol / access（authorize / nlsperm / volbtn 是别名）
+      cmd_playlist: import / other（create/delete/load/move/remove/rmlist 是别名）
+      cmd_usb     : 只有别名漏（warmup=rate、tone=test、restore=panic、recalc=defaults、devices=usblist）
+
+补齐（module/help.py）
+  · 新增一段「输出通道（set 分类）」：audio / on|off / ao / buffer / perf / resample / rate
+  · 「日志与诊断」补：log breaker（熔断）、log sink（详细级别/压缩）、log archive（按天摘要）、log open
+  · 「音量」段补：volkeys notifyvol（通知里的音量页开关）、volkeys access（是否用通知使用权接口）
+  · 歌单段补：pl play 1:名字（播另一台那份）、pl import（导入其他设备）、pl other（显示开关）
+  · 底部提示加一句：子命令一般还有别名（pl create=new、usb tone=test、volkeys volbtn=notifyvol）
+
+修完复测
+  · 主命令仍 0 漏；子命令只剩纯别名没写进 help（功能全都覆盖了）
+  · help all 从 114 行涨到 159 行；抽查 usb bits / volkeys notifyvol / volkeys access /
+    log breaker / log sink / log archive / audio ao / audio resample / find / mode /
+    pl import / pl other / ls -nN 全部命中
+  · 6 个相关测试全过，编译通过
+
+
+[第七十七次：三种输出通道统一成一个开关（系统默认 / AAudio-AudioTrack / USB 独占），并写进配置]
+用户提的问题：USB 独占和 AAudio/AudioTrack 实际上互斥，检查有没有矛盾，
+并且把三种状态保存进配置文件；注意平台兼容（别的平台实际没有第二种）。
+
+一、摸出来的"矛盾"
+  以前是两套独立开关：
+      usbdac 那边 ex_enabled（USB 独占开/关）
+      output 那边 output_mode（audiotrack / auto）
+  播放时的实际优先级是"独占优先"：只要 ex_enabled 且本次 usb on 过就走 usb，
+  output_mode 被无声忽略。也就是说：
+      · 配置文件里可以同时是"独占=开 + audiotrack"，语义上自相矛盾
+      · 切到 audiotrack 时并不会关掉独占设置，下次一 usb on 又"跳"回独占
+      · 用户看不出"我现在到底在哪条通道上"
+  功能上没崩，但状态是乱的。
+
+二、统一成一个开关（新增 utils/route.py）
+  设置项：settings.output_route = system | audiotrack | usb
+      system      系统默认输出（mpv 自己挑 AO，平台音频栈决定位深/采样率）
+      audiotrack  AAudio/AudioTrack 直通（Android 专有，低处理参数）
+      usb         USB 独占输出（Android + termux-usb 专有）
+  · sync_legacy() 把它同步回老键：output_mode（audiotrack/auto）+ ex_enabled，
+    这样所有老代码路径（player/engine/usbdac）不用改就跟着走，旧配置也能直接读
+    （没写 output_route 时按 ex_enabled / output_mode 反推）
+  · resolve_route() 算"实际生效"的通道，并给出降级原因：
+        route=usb 但本次没 usb on      → 退回 audiotrack（Android）/ system
+        route=usb 但 termux-usb 没响应  → 同上
+        平台不支持（Windows/桌面）      → 一律 system
+  · 平台兼容：platform_routes() 在非 Android 上只返回 ['system']，
+    set_route('audiotrack'/'usb') 直接拒绝并说明"本平台只有系统默认输出"
+
+三、命令与显示
+  · audio               面板：三种通道列出来（▶ 当前、"本平台没有"标注、"实际生效"行）
+  · audio system | audiotrack | usb    直接切（usb 会提示还要 usb on 授权）
+  · usb on              → 顺手把通道切成 usb（互斥，自动关掉 audiotrack）
+  · usb off             → 通道退回 audiotrack（Android）或 system
+  · 启动时打印：[输出] 系统默认输出（配置=usb，USB 独占没本次授权（usb on），先用…）
+    并在"配置≠实际"时给出"想用 X：先 usb on / audio x"
+  · status / info 的"输出"行也改成通道口径（不再只写 mpv 参数）
+
+四、实测
+  · 切 audiotrack → 配置 {output_route: audiotrack, output_mode: audiotrack, ex_enabled: False}
+  · 切 usb        → {output_route: usb, output_mode: auto, ex_enabled: True}（互斥，audiotrack 关掉）
+  · 切 system     → {output_route: system, output_mode: auto, ex_enabled: False}
+  · status 三条通道分别显示：系统默认输出 / AAudio/AudioTrack 直通 /
+    AAudio/AudioTrack 直通（USB 独占没本次授权（usb on），先用…）
+  · 模拟非 Android：platform_routes 只有 system，切 audiotrack/usb 都被拒绝并说明原因
+  · 真启动（/sdcard/qqmusic 96 首）：[输出] 系统默认输出（配置=system）
+  · 7 个相关测试全过，编译通过
+
+
+[第七十八次：从 USB 独占切到 audiotrack 时，自动做"off + cleanup"（两条合一）]
+用户的实测经验：只 set-usb off 不够，必须再 set-usb cleanup，独占残留才彻底清干净；
+现在 DAC 插着，可以现场验。
+
+一、为什么"只 off 不干净"
+  独占链路是 termux-usb 起的包装进程 → usbsink。off 只做了：
+      解除本次武装 + 关独占设置 + （可能）停掉自己那一路 sink
+  但 termux-usb 的包装进程可能还拿着设备 fd，系统那头就认为接口仍被占用，
+  于是下一次切回 audiotrack 时音频栈还在等它松手 —— 这就是必须补一条 cleanup 的原因。
+
+二、改成一次动作（utils/usbdac.py + utils/route.py）
+  · 新增 usbdac.kill_termux_usb_wrappers()：
+        pkill 只匹配 "termux-usb … -e …usbsink / …usbprobe" 的包装进程，
+        不碰 termux-usb -l 这类查询
+  · 新增 usbdac.release_all(verbose, wait=0.4)：
+        1) disarm_usb()（解除本次武装）
+        2) save_config(enabled=False) + exclusive.save_config(False)
+        3) sweep_sinks()（清 usbsink）
+        4) kill_termux_usb_wrappers()（清包装）
+        5) 稍等一下让内核把接口还给 snd-usb-audio
+  · route.set_route(route, ctx)：当"从 usb 切走"时自动调 _teardown_usb(ctx)：
+        先停掉正在跑的那一路（ctx.player.usb.stop()），再 release_all()
+        切换成功的提示里会追加一行"USB 独占已彻底收干净：…"
+  · 顺手修了 cmd_audio 的 audiotrack 分支：它原来把 set_route 的返回说明丢了、
+    自己写死一句提示，导致清理细节看不到；现在直接打印 set_route 的说明。
+
+三、现场测试（DAC 正插着：/dev/bus/usb/001/002）
+  · 造两个"假残留"（cmdline 里分别带真实 usbsink 路径、带 termux-usb 包装形式），
+    先确认 pkill 能匹配到它们
+  · 调 release_all() → 两个假残留全部消失（Popen.poll() 不为 None），
+    提示变成"已关闭独占设置；残留的独占进程/包装已清理"
+  · set-audio usb → set-audio audiotrack 走一遍完整命令链路：
+        输出 "✔ 已切换输出通道为：AAudio/AudioTrack 直通（下一首生效）
+              USB 独占已彻底收干净：清了残留独占进程、已关闭独占设置"
+        配置 {output_route: audiotrack, output_mode: auto, ex_enabled: False}，armed=False
+  · 切换之后 termux-usb -l 仍能看到设备（说明没把设备搞丢）
+  · 真跑 usb on 需要人工点授权弹窗，脚本没法代按，所以这一环没自动化；
+    现场验证用的是"假残留 + 真实清理函数"，行为一致
+
+四、现状
+  · 输出通道已按用户口径恢复为 audiotrack（route=audiotrack, effective=audiotrack）
+  · 7 个相关测试全过，编译通过

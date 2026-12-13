@@ -20,11 +20,13 @@ import json
 import os
 import sys
 import threading
+import time
 import traceback
 from collections import deque
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LOG_DIR = os.path.join(_ROOT, 'logs')
+from utils import paths as _paths   # 配置在 user_data/，日志在 logs/
+LOG_DIR = _paths.LOG_DIR
 SESSION_FILE = os.path.join(LOG_DIR, 'session-%s.log')
 ERROR_FILE = os.path.join(LOG_DIR, 'errors.log')
 MAX_SESSION = 2 * 1024 * 1024
@@ -80,7 +82,18 @@ def redact(text):
 
 def event(kind, msg):
     """记一条时间线事件（同时进内存与会话日志）。"""
+    # 事件也可能被循环刷：同一内容 30 秒内最多写 20 条
+    try:
+        from utils import logguard
+        _ok, _note = logguard.get('events', window=30.0, burst=20).check(
+            ('event', kind, str(msg)[:80]))
+    except Exception:
+        _ok, _note = True, ''
+    if not _ok:
+        return ''
     line = '%s [%s] %s' % (_now(), kind, redact(msg))
+    if _note:
+        line += ' ' + _note
     with _LOCK:
         _TIMELINE.append(line)
         fp = _session_fp()
@@ -100,9 +113,68 @@ def event(kind, msg):
     return line
 
 
+MAX_ERROR_LOG = 8 * 1024 * 1024      # errors.log 超过 8MB 就滚一份 .1
+MAX_ERROR_WRITES = 2000              # 单次运行最多【写】2000 条
+MAX_ERROR_KEYS = 300                 # 单次运行最多记 300 种不同的异常
+# 说明：限额按"写次数"和"种类数"两个维度卡，不按"发生次数"卡 ——
+# 同一个错刷 10 万次只占 1 个种类、几次写入，不会把额度吃光，
+# 后面真出现一个没见过的重要异常，照样能写进去。
+
+
+def _rotate_error_log():
+    try:
+        if os.path.exists(ERROR_FILE) and os.path.getsize(ERROR_FILE) > MAX_ERROR_LOG:
+            os.replace(ERROR_FILE, ERROR_FILE + '.1')
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def error(exc=None, where=''):
-    """记一条异常（含堆栈），同时进 errors.log。"""
+    """记一条异常（含堆栈），同时进 errors.log。
+
+    两条保命措施（都是一晚上 3.75GB 的教训）：
+      · 同类异常 5 秒内重复出现只写前 3 条，之后每 100 条写一行计数
+      · errors.log 超过 8MB 滚一份 .1；单次运行最多 2000 条
+    触发场景：在 python REPL 里跑过播放器之后，我们的 excepthook 还挂着，
+    REPL 那边一旦陷入"读一行报一次错"的循环，每条都带完整 traceback（几 KB），
+    一晚上就能写出几个 G。
+    """
     _STATE['errors'] = int(_STATE.get('errors') or 0) + 1
+    # 统一熔断：同一内容在窗口内重复就不写盘（第一次、内容变了都一定写）
+    try:
+        sig = (where or '-', type(exc).__name__ if exc is not None else 'exc',
+               (str(exc) if exc is not None else '')[:80])
+    except Exception:
+        sig = (where or '-', 'exc', '')
+    try:
+        from utils import logguard
+        _br = logguard.get('errors')
+        write, note = _br.check(sig)
+    except Exception:
+        write, note = True, ''
+    if not write:
+        return '（同类异常重复，已熔断省略）'
+    # 两个维度的限额：写次数 + 异常种类数。新种类永远优先放行。
+    keys = _STATE.setdefault('error_keys', set())
+    writes = int(_STATE.get('error_writes') or 0)
+    is_new = sig not in keys
+    if writes >= MAX_ERROR_WRITES and not (is_new and len(keys) < MAX_ERROR_KEYS):
+        if not _STATE.get('writes_capped_said'):
+            _STATE['writes_capped_said'] = True
+            with _LOCK:
+                try:
+                    with open(ERROR_FILE, 'a', encoding='utf-8', errors='ignore') as f:
+                        f.write('\n[日志] 本次运行已写 %d 条异常、%d 种，'
+                                '后续只记新种类\n' % (writes, len(keys)))
+                except Exception:
+                    pass
+        return '（写入限额已到，只记新种类的异常）'
+    if len(keys) < MAX_ERROR_KEYS or not is_new:
+        keys.add(sig)
+    _STATE['error_writes'] = writes + 1
+    _rotate_error_log()
     if exc is not None:
         tb = ''.join(traceback.format_exception(type(exc), exc,
                                                 exc.__traceback__))
@@ -118,9 +190,14 @@ def error(exc=None, where=''):
             with open(ERROR_FILE, 'a', encoding='utf-8', errors='ignore') as f:
                 f.write('\n' + '=' * 60 + '\n')
                 f.write(redact(head) + '\n')
+                if note:
+                    f.write(redact(note) + '\n')
                 f.write(redact(tb) + '\n')
-        except Exception:
-            pass
+                f.flush()
+            _STATE['last_error_write'] = 'ok'
+        except Exception as exc:
+            # 以前这里静默失败，用户会看到"已记录这次异常"，却找不到文件
+            _STATE['last_error_write'] = 'fail: %r' % (exc,)
         cp = _STATE.get('collect_fp')
         if cp:
             try:
@@ -170,6 +247,74 @@ def stop_collection():
     return True, path
 
 
+def reopen_session():
+    """关掉当前会话日志句柄，下次写入时重新打开。
+
+    为什么需要：logarch 整理老日志时会用"写临时文件 + 改名"的方式重写文件，
+    而我们这边的 append 句柄还指着被换掉的那个 inode —— 不重开的话，
+    整理之后写的事件全都会消失。
+    """
+    global _SESSION_FP
+    try:
+        if _SESSION_FP is not None:
+            _SESSION_FP.close()
+    except Exception:
+        pass
+    _SESSION_FP = None
+    return True
+
+
+def flush_breakers():
+    """把日志熔断里"压着没写"的计数落成汇总行。
+
+    这样即使一个错误在循环里发生了几百万次，日志里也会留下
+    "累计 N 次" 这样一个整数，而不是一片空白。
+    """
+    out = []
+    try:
+        from utils import logguard
+        for st in logguard.all_stats():
+            b = logguard.get(st['name'])
+            for line in b.drain():
+                out.append('[%s] %s' % (b.name, line))
+    except Exception:
+        return []
+    if out:
+        _mklogdir()
+        try:
+            with open(ERROR_FILE, 'a', encoding='utf-8', errors='ignore') as f:
+                f.write('\n' + '=' * 60 + '\n')
+                for line in out:
+                    f.write(line + '\n')
+                f.flush()
+        except Exception:
+            pass
+    return out
+
+
+def uninstall_hooks():
+    """把 sys.excepthook / threading.excepthook 还原。
+
+    不还原的后果（实测）：在 python REPL 里 import run 跑过一次之后，
+    REPL 里任何一个错（包括手滑敲个 'e'）都会被写进项目 logs/errors.log；
+    如果 REPL 本身陷入"读一行报一次错"的循环，一晚上能写出 3.75GB。
+    """
+    old = _STATE.get('old_hooks') or {}
+    try:
+        if 'excepthook' in old:
+            sys.excepthook = old['excepthook']
+    except Exception:
+        pass
+    try:
+        if 'threading' in old:
+            threading.excepthook = old['threading']
+    except Exception:
+        pass
+    _STATE['old_hooks'] = {}
+    _STATE['hooks_installed'] = False
+    return True
+
+
 def install_hooks():
     """未捕获异常写进 errors.log（主线程 + 子线程）。
 
@@ -177,15 +322,29 @@ def install_hooks():
     """
     def _hook(exc_type, exc, tb):
         try:
-            error(exc, 'uncaught')
-            sys.stderr.write('\n[日志] 已记录这次异常：%s\n' % ERROR_FILE)
-            sys.stderr.write('[日志] 输入 log start 可重开采集，report 生成诊断包\n')
+            ret = error(exc, 'uncaught')
+            # 同类异常被合并/超上限时只在 stderr 提示前几次，别把终端也刷爆
+            quiet = isinstance(ret, str) and ret.startswith('（')
+            _w = _STATE.get('last_error_write') or ''
+            if not quiet:
+                if _w.startswith('ok'):
+                    sys.stderr.write('\n[日志] 已记录这次异常：%s\n' % ERROR_FILE)
+                else:
+                    sys.stderr.write('\n[日志] 这次异常没能写进文件（%s）\n'
+                                     % (_w or '未知原因'))
+                    sys.stderr.write('[日志] 目标路径：%s\n' % ERROR_FILE)
+                sys.stderr.write('[日志] 输入 log start 可重开采集，report 生成诊断包\n')
         except Exception:
             pass
         if issubclass(exc_type, KeyboardInterrupt):
             return
         sys.__excepthook__(exc_type, exc, tb)
 
+    if _STATE.get('hooks_installed'):
+        return True                     # 已经装过，别把"原钩子"覆盖成我们自己的
+    _STATE['old_hooks'] = {'excepthook': sys.excepthook,
+                           'threading': getattr(threading, 'excepthook', None)}
+    _STATE['hooks_installed'] = True
     sys.excepthook = _hook
     try:
         threading.excepthook = lambda args: _hook(args.exc_type, args.exc_value,
@@ -299,13 +458,9 @@ def build_report(out_dir=None, extra_note=''):
         '（本文件会随诊断包一起上传，可以随意编辑）\n')
 
     for label, src in (('errors.log', ERROR_FILE),
-                       ('usb_sink.log', os.path.join(_ROOT, 'usb_sink.log')),
-                       ('engine.log', os.path.join(
-                           os.environ.get('TMPDIR') or '/tmp',
-                           'audioplayer_engine.log')),
-                       ('mpv.log', os.path.join(
-                           os.environ.get('TMPDIR') or '/tmp',
-                           'audioplayer_last.log'))):
+                       ('usb_sink.log', os.path.join(_ROOT, 'logs', 'usb_sink.log')),
+                       ('engine.log', _paths.tmpdir('audioplayer_engine.log')),
+                       ('mpv.log', _paths.tmpdir('audioplayer_last.log'))):
         txt = _tail(src)
         if txt:
             files[label] = txt
@@ -315,9 +470,9 @@ def build_report(out_dir=None, extra_note=''):
         files['collect.log'] = _tail(sp, 5000)
 
     _mklogdir()
-    for label, src in (('config/progress.json', os.path.join(_ROOT, 'progress.json')),
+    for label, src in (('config/progress.json', os.path.join(_ROOT, 'user_data', 'progress.json')),
                        ('config/dac_profiles.json',
-                        os.path.join(_ROOT, 'dac_profiles.json'))):
+                        os.path.join(_ROOT, 'user_data', 'dac_profiles.json'))):
         try:
             if label.endswith('progress.json'):
                 d = json.load(open(src, encoding='utf-8'))

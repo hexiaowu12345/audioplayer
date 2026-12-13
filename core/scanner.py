@@ -397,8 +397,14 @@ def get_audio_metadata(file_path):
     return _ffprobe_metadata(file_path)
 
 
-def print_pipeline_info(meta):
-    """打印音频链路信息"""
+def print_pipeline_info(meta, live=None):
+    """打印音频链路信息。
+
+    live：当前独占会话的 usbdac.UsbPlayback.info()（可选）。
+    有它就用会话里的真实拓扑算，不再去问设备 —— 以前信息页用
+    get_profile()，一旦当前没解析到设备就退回"未探测"兜底档案，
+    明明耳机支持 24/32bit，却显示"设备吃不下 24 bit，降位"。
+    """
     print("=" * 55)
     print(get_str("audio_info_title"))
     print("=" * 55)
@@ -413,20 +419,12 @@ def print_pipeline_info(meta):
     print("")
     # ---- 链路：输入 -> 重采样 -> 最终输出（分开写清楚，别再用一句"自动适配"糊过去）----
     try:
-        src_rate = int(meta.get('raw_sample_rate') or 0)
-        src_bits = int(meta.get('raw_bits') or meta.get('bits') or 0)
+        src_rate, src_bits = _src_format(meta)
     except Exception:
         src_rate, src_bits = 0, 0
-    if not src_rate:
-        # 有些容器读不到 raw_sample_rate，退一步从显示用的 khz 字符串里解析
-        try:
-            import re as _re
-            m = _re.search(r'([\d.]+)\s*kHz', str(meta.get('khz') or ''), _re.I)
-            if m:
-                src_rate = int(float(m.group(1)) * 1000)
-        except Exception:
-            src_rate = 0
-    out_rate, out_bits, how, notes, _pinfo = _pipeline_targets(src_rate, src_bits)
+    _live_prof = (live or {}).get('profile') if isinstance(live, dict) else None
+    out_rate, out_bits, how, notes, _pinfo = _pipeline_targets(src_rate, src_bits,
+                                                              profile=_live_prof)
 
     print("  " + get_str("audio_resample"))
     if src_rate and out_rate:
@@ -560,28 +558,54 @@ def _bits_stage(src_bits, out_bits, sample_fmt, is_usb, alt=None,
     return ' → '.join(parts)
 
 
-def _pipeline_targets(src_rate, src_bits):
-    """算出"最终输出"是什么：USB 直连就给实际 rate/bits/alt，否则给系统输出。"""
+def _pipeline_targets(src_rate, src_bits, profile=None):
+    """算出"最终输出"是什么：USB 直连就给实际 rate/bits/alt，否则给系统输出。
+
+    profile 可以外部传进来（播放中直接用当前会话的档案，最准）。
+    没有 live 信息时用 cached_profile()：只读本地缓存，不去问 termux-usb，
+    免得信息页跟着 Termux:API 一起卡。
+    """
     notes = []
+    usb_active = False
     try:
         from utils import usbdac
         cfg = usbdac.load_config()
-        devs = usbdac.list_devices()
-        if cfg.get('enabled') and devs:
-            prof = usbdac.get_profile()
-            rate, bits, ns = usbdac.choose_format(src_rate, src_bits, 2, profile=prof)
-            alt = usbdac._alt_of(prof, bits) or {}
-            how = ("USB 直连（独占）%d kHz / %d bit%s"
-                   % (rate // 1000, bits,
-                      ('，alt %s' % alt.get('alt')) if alt.get('alt') else ''))
-            notes.extend(ns[1:] if len(ns) > 1 else [])
-            return rate, bits, how, notes, {'usb': True, 'alt': alt.get('alt')}
+        if cfg.get('enabled') and usbdac.usb_armed():
+            if profile is None:
+                devs = usbdac.list_devices()
+                # API 没响应时 devs 会是空/旧的，但"记住过设备路径 + 查询确实失败"
+                # 才按独占算。注意：程序刚起来、一次都还没查过的时候不能算失败，
+                # 否则没插耳机也会显示"USB 直连（独占）"（启动时 info 的误判就来自这里）
+                usb_active = bool(devs) or (bool(cfg.get('device'))
+                                            and usbdac.devs_query_failed())
+            else:
+                usb_active = True
+            if usb_active:
+                # 用"播放器真正会用的那份档案"：按记住的路径取，
+                # 和 player._start_usb 里 get_profile(cfg['device']) 完全一致。
+                try:
+                    prof = profile or usbdac.get_profile(cfg.get('device'))
+                except Exception:
+                    prof = profile or usbdac.cached_profile()
+                if prof.get('_source') == 'cache' or profile is not None:
+                    rate, bits, ns = usbdac.choose_format(src_rate, src_bits, 2,
+                                                          profile=prof)
+                    alt = usbdac._alt_of(prof, bits) or {}
+                    how = ("USB 直连（独占）%s / %d bit%s"
+                           % (_khz(rate), bits,
+                              ('，alt %s' % alt.get('alt')) if alt.get('alt') else ''))
+                    notes.extend(ns[1:] if len(ns) > 1 else [])
+                    return rate, bits, how, notes, {'usb': True, 'alt': alt.get('alt'),
+                                                    'bits': bits, 'rate': rate}
     except Exception:
-        pass
+        usb_active = False
     try:
         from utils import usbdac as _u
-        if _u.load_config().get('enabled') and not _u.list_devices():
-            notes.append('独占已开启，但当前没有 USB 音频设备 —— 本次走系统输出')
+        if _u.load_config().get('enabled') and not usb_active:
+            if not _u.usb_armed():
+                notes.append('独占设置开着，但本次运行还没 usb on —— 走系统输出')
+            else:
+                notes.append('独占已开启，但当前没有 USB 音频设备 —— 本次走系统输出')
     except Exception:
         pass
     try:
@@ -597,6 +621,27 @@ def _pipeline_targets(src_rate, src_bits):
     return 0, 0, how, notes, {'usb': False, 'alt': None}
 
 
+def _src_format(meta):
+    """从元数据里取 (源采样率, 源位深)，容器没给 raw_* 时退回显示字段。"""
+    try:
+        src_rate = int(meta.get('raw_sample_rate') or 0)
+    except Exception:
+        src_rate = 0
+    try:
+        src_bits = int(meta.get('raw_bits') or meta.get('bits') or 0)
+    except Exception:
+        src_bits = 0
+    if not src_rate:
+        try:
+            import re as _re
+            m = _re.search(r'([\d.]+)\s*kHz', str(meta.get('khz') or ''), _re.I)
+            if m:
+                src_rate = int(float(m.group(1)) * 1000)
+        except Exception:
+            src_rate = 0
+    return src_rate, src_bits
+
+
 # ================= 新增：详细歌曲信息（info 命令） =================
 def _human_size(num):
     try:
@@ -610,8 +655,13 @@ def _human_size(num):
     return f"{num:.1f} GB"
 
 
-def print_detail_info(meta, index=None, total=None):
-    """完整展示当前曲目的标签与音轨参数。"""
+def print_detail_info(meta, index=None, total=None, live_out=None):
+    """完整展示当前曲目的标签与音轨参数。
+
+    live_out：当前播放会话的真实输出（"USB 直连（独占）48 kHz / 32 bit"）。
+    有它就优先用 —— info 以前无脑打印 mpv 那句"系统默认（mpv 自动选 AO）"，
+    独占正在跑的时候也是这句，等于骗人。
+    """
     if not meta:
         print(get_str("no_current_song"))
         return
@@ -645,10 +695,24 @@ def print_detail_info(meta, index=None, total=None):
     print(f"  大小   : {_human_size(meta.get('file_size'))}")
     print(f"  封面   : {'有' if meta.get('has_cover') else '无'}")
     try:
-        from utils import output as _out
-        print(f"  输出   : {_out.summary_line()}")
+        if live_out:
+            print(f"  输出   : {live_out}")
+        else:
+            _sr, _sb = _src_format(meta)
+            _or, _ob, _how, _notes, _pi = _pipeline_targets(_sr, _sb)
+            print(f"  输出   : {_how}")
     except Exception:
-        pass
+        try:
+            from utils import output as _out
+            try:
+                from utils import route as _route
+                _d = _route.describe()
+                print("  输出   : %s%s" % (_route.LABELS[_d['effective']],
+                                          ('（' + _d['why'] + '）') if _d['why'] else ''))
+            except Exception:
+                print(f"  输出   : {_out.summary_line()}")
+        except Exception:
+            pass
     if meta.get('encoder'):
         print(f"  编码器 : {meta['encoder']}")
     print(f"  路径   : {meta.get('file_path', '')}")
