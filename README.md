@@ -106,7 +106,8 @@ bash tools/build.sh armeabi-v7a
 `/sdcard` 是 noexec，所以产物不会就地运行；启动时会把仓库里的那份同步到 `~/.local/share/audioplayer/bin/<ABI>/` 再执行。
 
 
-## 常用命令
+<details>
+<summary><b> 常用指令 </b></summary>
 
 | 命令 | 作用 |
 | --- | --- |
@@ -130,6 +131,8 @@ bash tools/build.sh armeabi-v7a
 <summary> 点击这段文字即可查看完整指令信息（help all）</summary>
 
 ![help all 截图](picture/help.jpg)
+
+</details>
 
 </details>
 
