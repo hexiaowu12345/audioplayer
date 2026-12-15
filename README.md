@@ -107,7 +107,7 @@ bash tools/build.sh armeabi-v7a
 
 
 <details>
-<summary><b> 常用指令 </b></summary>
+<summary><b> 常用指令(点击展开) </b></summary>
 
 | 命令 | 作用 |
 | --- | --- |
