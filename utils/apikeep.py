@@ -139,7 +139,7 @@ class ApiKeeper(object):
         self.stats['last'] = msg
         self.stats['last_at'] = time.time()
         try:
-            self.log('  [termux:API] ' + msg)
+            self.log('  [ termux:API ] ' + msg)
         except Exception:
             pass
 
