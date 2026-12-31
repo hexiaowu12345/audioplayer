@@ -89,7 +89,7 @@ def verify_media(path):
                 length = float(getattr(getattr(m, 'info', None), 'length', 0) or 0)
                 if length > 0:
                     return True, 'ok'
-                return False, '时长读出来是 0（多半是坏文件）'
+                return False, '时长读出来是 0（可能是坏文件）'
         except Exception as exc:
             reason = '%s: %s' % (type(exc).__name__, exc)
             # mutagen 认不出（有些怪容器）→ 交给 ffprobe 再确认一次
@@ -110,7 +110,11 @@ def _ffprobe_alive(path, timeout=12):
         r = subprocess.run(
             [FFPROBE_PATH, '-v', 'error', '-show_entries', 'format=duration',
              '-of', 'default=nw=1:nk=1', path],
-            capture_output=True, text=True, timeout=timeout)
+            capture_output=True, timeout=timeout)
+        # 不用 text=True：中文 Windows 会用 cp936 解 ffprobe 的 UTF-8 输出，
+        # 输出里有中文（路径/标签）就直接 UnicodeDecodeError —— 表现成"这首歌读不出时长"
+        r.stdout = (r.stdout or b'').decode('utf-8', 'replace')
+        r.stderr = (r.stderr or b'').decode('utf-8', 'replace')
     except subprocess.TimeoutExpired:
         return False, 'ffprobe 超时（文件可能损坏或卡住）'
     except Exception as exc:
@@ -429,7 +433,7 @@ def print_pipeline_info(meta, live=None):
     print("  " + get_str("audio_resample"))
     if src_rate and out_rate:
         if src_rate == out_rate:
-            print("    重采样   : 不需要（%s 直通）" % _khz(src_rate))
+            print("    重采样   : 无（%s 直通）" % _khz(src_rate))
         else:
             try:
                 ratio = out_rate * 100.0 / src_rate
@@ -442,15 +446,24 @@ def print_pipeline_info(meta, live=None):
               % (_khz(src_rate), mixer_short_name()))
     else:
         print("    重采样   : 未知源采样率，交给解码器自行处理")
+    # 极致完美：解码一出来就转 32bit 浮点，链路里"解码"那段要写 flt 而不是源文件的整型
+    _pf = False
+    try:
+        from utils import usbdac as _ud
+        _pf = bool(_ud.perfect_enabled())
+    except Exception:
+        _pf = False
+    _fmt = 'flt' if _pf else meta.get('sample_fmt')
     print("    位深链路 : %s"
-          % _bits_stage(src_bits, out_bits, meta.get('sample_fmt'),
-                        _pinfo.get('usb'), _pinfo.get('alt')))
+          % _bits_stage(src_bits, out_bits, _fmt,
+                        _pinfo.get('usb'), _pinfo.get('alt'), perfect=_pf))
     print("    最终输出 : %s" % how)
     for n in notes:
         print("              · %s" % n)
     print("")
     print(get_str("audio_signal"))
-    print(get_str("audio_signal_val", fmt=meta['sample_fmt']))
+    # 极致完美时解码格式是 32bit 浮点（flt），不是源文件那个整型
+    print(get_str("audio_signal_val", fmt=_fmt or meta['sample_fmt']))
     print("=" * 55)
 
 
@@ -509,7 +522,7 @@ def mixer_short_name():
 
 
 def _bits_stage(src_bits, out_bits, sample_fmt, is_usb, alt=None,
-                mixer=None, exclusive=False):
+                mixer=None, exclusive=False, perfect=False):
     """把"源位深 → 解码位深 → 设备位深 → 输出位深"串成一条链。
 
     刻意写得保守：
@@ -531,8 +544,12 @@ def _bits_stage(src_bits, out_bits, sample_fmt, is_usb, alt=None,
 
     if is_usb:
         if out_bits:
-            if src_bits and out_bits < src_bits:
-                parts.append('USB 声卡 %d bit（设备吃不下 %d bit，降位）'
+            if perfect:
+                # 处理链路是 32bit 浮点，最后一步才降到声卡这一档
+                parts.append('USB 声卡 %d bit（alt %s，处理链路 32 bit 浮点→'
+                             % (out_bits, alt if alt else '-'))
+            elif src_bits and out_bits < src_bits:
+                parts.append('USB 声卡 %d bit（设备声卡不支持 %d bit，已降位）'
                              % (out_bits, src_bits))
             elif src_bits and out_bits > src_bits:
                 parts.append('USB 声卡 %d bit（补零升位，不会多出信息）' % out_bits)
@@ -553,7 +570,7 @@ def _bits_stage(src_bits, out_bits, sample_fmt, is_usb, alt=None,
         if excl:
             parts.append('输出 由设备/驱动位深决定（不经过系统混音器）')
         else:
-            parts.append('输出 由设备决定（系统混音位深看不到）')
+            parts.append('输出 由设备决定（无法看到最终输出）')
 
     return ' → '.join(parts)
 
@@ -603,7 +620,7 @@ def _pipeline_targets(src_rate, src_bits, profile=None):
         from utils import usbdac as _u
         if _u.load_config().get('enabled') and not usb_active:
             if not _u.usb_armed():
-                notes.append('独占设置开着，但本次运行还没 usb on —— 走系统输出')
+                notes.append('独占设置已开启，但本次运行还没 usb on —— 走系统输出')
             else:
                 notes.append('独占已开启，但当前没有 USB 音频设备 —— 本次走系统输出')
     except Exception:

@@ -1,8 +1,11 @@
 import sys
 import os
+import time
 from core.engine import start_playback
 
 def main():
+    print("欢迎使用本播放器，项目正在启动....\n")
+    time.sleep(0.8)
     try:
         from utils.storage import ensure_progress_file
         ensure_progress_file()
@@ -19,22 +22,29 @@ def main():
         target_folders = sys.argv[1:]
     else:
         # 根据操作系统自动选择默认路径
+        #这里是Windows系统的选择路径，要改就在下面改就可以了
         if sys.platform.startswith('win'):
             target_folders = [
                 r"C:\music",
+                
+                
+                
                 # 以后要加新路径就往这里加
             ]
         elif ('com.termux' in os.environ.get('PREFIX', '')
               or sys.platform.startswith('android')):
             # Termux / Android
+            #android设备在这里改
             target_folders = [
                 "/sdcard/下载",
                 "/sdcard/qqmusic",
                 "/sdcard/我的文件",
-                "/sdcard/Music"
+                "/sdcard/Music",
+                "/sdcard"
             ]
         else:
-            # 桌面 Linux（macOS 也能跑，目录不存在会自动跳过）
+            # 桌面 Linux
+            #其他平台可以在这里改
             home = os.path.expanduser('~')
             target_folders = [
                 os.path.join(home, 'Music'),

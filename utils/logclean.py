@@ -191,7 +191,7 @@ def clean(everything=False, archive_only=False, days=None, dry=False,
                 rep['truncated'].append((name, size))
                 rep['freed'] += size
             else:
-                rep['failed'].append((name, size, '被占用，清空也失败'))
+                rep['failed'].append((name, size, '被占用，清空可能失败'))
             continue
 
         if dry:
@@ -277,8 +277,8 @@ def print_report(rep, verbose=True):
     else:
         print('  log clean          按保留天数删（log clean 7 临时改 7 天）')
         print('  log clean all      全清    log clean archive  只清摘要归档')
-        print('  log clean dry      只预览不删（保险起见先看一眼）')
-        print('  提示：想留事件又省空间，用 log archive（整理成摘要，不丢异常）')
+        print('  log clean dry      只预览不删（如果不确定可以先看一眼）')
+        print('  想留事件又省空间，用 log archive（整理成摘要，不丢异常）')
     print('=' * 58)
     print()
     return None

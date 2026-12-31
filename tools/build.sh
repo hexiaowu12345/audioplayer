@@ -34,6 +34,38 @@ detect_abi() {
 }
 
 ABI="${1:-$(detect_abi)}"
+
+# ---- 架构自检：别在 64 位机器上把 64 位产物塞进 armeabi-v7a/ ----
+# 本脚本里的 gcc 没有 -m32/-march，产物架构就是本机架构；
+# 所以 "bash build.sh armeabi-v7a" 在 64 位机上只会得到 64 位二进制（塞进 v7a 目录是错的）。
+# 32 位产物请在 32 位设备上跑 `bash tools/build.sh`（会自动识别成 armeabi-v7a）。
+HOST_M="$(uname -m)"
+case "$ABI:$HOST_M" in
+    armeabi-v7a:aarch64|armeabi-v7a:arm64|x86:aarch64|x86_64:aarch64)
+        if [ "${FORCE_ABI:-0}" != "1" ]; then
+            echo "!! 架构警告：本机是 $HOST_M，却要生成 $ABI 目录的产物。"
+            echo "   Termux 的 gcc 不会自动 -m32，出来的是 64 位二进制 -> 32 位机器加载失败。"
+            echo "   32 位产物请在 32 位设备上跑：bash tools/build.sh（自动就是 armeabi-v7a）"
+            echo "   确认你用的是能出 32 位产物的交叉工具链，再 FORCE_ABI=1 重跑。"
+            exit 1
+        fi
+        ;;
+esac
+
+# 编完再核一遍 ELF 位宽：32 位 = 1，64 位 = 2（上面没拦住时的第二道闸）
+check_elf() {
+    _f="$1"
+    case "$ABI" in
+        armeabi-v7a|x86) _want=1 ;;
+        *)               _want=2 ;;
+    esac
+    _got="$(od -An -tu1 -j4 -N1 "$_f" 2>/dev/null | tr -d ' ') "
+    _got="$(echo $_got)"
+    if [ -n "$_got" ] && [ "$_got" != "$_want" ]; then
+        echo "!! $_f 的 ELF 位宽($_got) 与 $ABI 期望($_want) 不符 —— 产物可能放错目录" >&2
+        exit 1
+    fi
+}
 OUT="$ROOT_DIR/bin/$ABI"
 mkdir -p "$OUT"
 echo "== 架构: $ABI"
@@ -60,10 +92,12 @@ if [ "$STATIC_OK" = "1" ]; then LDFLAGS_EXTRA="-static"; else LDFLAGS_EXTRA=""; 
 # usbsink：只依赖 libc/libm/libdl —— 动态产物在任何 Termux 上都能直接跑
 gcc -O2 -Wall $LDFLAGS_EXTRA -o "$OUT/usbsink" "$SRC/usbsink.c" -lm -lpthread
 echo "   ✓ usbsink  （只依赖 libc/libm/libdl，用户不用装任何额外包）"
+check_elf "$OUT/usbsink"
 
 # usbprobe：依赖 libusb-1.0.so
 if gcc -O2 -Wall $LDFLAGS_EXTRA -o "$OUT/usbprobe" "$SRC/usbprobe.c" $LIBUSB 2>/dev/null; then
     echo "   ✓ usbprobe （依赖 libusb-1.0.so）"
+    check_elf "$OUT/usbprobe"
 else
     rm -f "$OUT/usbprobe"
     echo "   ✗ usbprobe 编译失败：多半没装 libusb → pkg install libusb" >&2
@@ -93,54 +127,16 @@ if [ -f "$OUT/usbprobe" ] && [ "$STATIC_OK" = "0" ]; then
 fi
 
 # ---------- 启动壳（路径自定位，整个 bin/<ABI>/ 可以整体搬走） ----------
-cat > "$OUT/usbsink-launch" << 'LAUNCH'
-#!/data/data/com.termux/files/usr/bin/sh
-# termux-usb -e 只能带一个命令、不能带参数，这里把环境变量转成 usbsink 的参数
-#
-# 底层看门狗：如果播放器进程（USBSINK_WATCH）消失 —— 包括用户直接把 Termux
-# 从后台划掉、或 Termux 被系统杀掉、Python 来不及跑任何清理 —— 这个 shell 循环
-# 会立刻把 usbsink 干掉，让它走 release_iface() 把接口还给内核驱动。
-SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
-BIN="$SELF_DIR/usbsink"
-[ -d "$SELF_DIR/lib" ] && LD_LIBRARY_PATH="$SELF_DIR/lib:$LD_LIBRARY_PATH"
-export LD_LIBRARY_PATH
-SELF=$$
-if [ -n "$USBSINK_WATCH" ] && [ "$USBSINK_WATCH" -gt 0 ] 2>/dev/null; then
-  (
-    while kill -0 "$USBSINK_WATCH" 2>/dev/null && kill -0 "$SELF" 2>/dev/null; do
-      sleep 1
-    done
-    if kill -0 "$SELF" 2>/dev/null; then
-      echo "[看门狗/shell] 播放器已退出，正在结束独占进程 $SELF" >&2
-      kill -TERM "$SELF" 2>/dev/null
-      sleep 3
-      kill -KILL "$SELF" 2>/dev/null
-    fi
-  ) &
+# 源码就是 tools/usbsink-launch.sh，这里原样复制。
+# 以前是内嵌在本脚本里的 heredoc：产物 bin/<ABI>/usbsink-launch 有、源码里找不到，
+# 别人改不了也以为缺文件（2026-12-15 用户指出）。
+if [ -f "$SRC/usbsink-launch.sh" ]; then
+    cp -f "$SRC/usbsink-launch.sh" "$OUT/usbsink-launch"
+    echo "   ✓ usbsink-launch （源码：tools/usbsink-launch.sh）"
+else
+    echo "!! 缺 tools/usbsink-launch.sh（启动壳源码），生成不了 $OUT/usbsink-launch" >&2
+    exit 1
 fi
-SEC=""
-[ -n "$USBSINK_SECONDS" ] && SEC="--seconds $USBSINK_SECONDS"
-FRQ=""
-[ -n "$USBSINK_FREQ" ] && FRQ="--freq $USBSINK_FREQ"
-CTL=""
-[ -n "$USBSINK_CTL" ] && CTL="--ctl $USBSINK_CTL"
-VOL=""
-[ -n "$USBSINK_VOL" ] && VOL="--vol $USBSINK_VOL"
-SOFT=""
-[ -n "$USBSINK_SOFTVOL" ] && SOFT="--soft-vol 1"
-HW=""; [ -n "$USBSINK_HWVOL" ] && HW="--hw-vol-blind 1"
-MIC=""
-[ -n "$USBSINK_MICRO" ] && MIC="--micro 1"
-[ -n "$USBSINK_DENOM" ] && MIC="--denom $USBSINK_DENOM"
-exec "$BIN" "${USBSINK_MODE:-play}" \
-    --rate "${USBSINK_RATE:-48000}" \
-    --bits "${USBSINK_BITS:-24}" \
-    --ch "${USBSINK_CH:-2}" \
-    --buf "${USBSINK_BUF:-0.5}" $SEC $FRQ $CTL $VOL $SOFT $HW $MIC ${USBSINK_TOPO:-} \
-    ${USBSINK_WATCH:+--watch-pid "$USBSINK_WATCH"} ${USBSINK_FORCE:+--force 1} \
-    ${USBSINK_URB:+--urb "$USBSINK_URB"} ${USBSINK_FRAMES:+--frames "$USBSINK_FRAMES"} \
-    ${USBSINK_LEAD:+--lead "$USBSINK_LEAD"}
-LAUNCH
 chmod +x "$OUT/usbsink-launch"
 
 # ---------- 安装到可执行位置 ----------

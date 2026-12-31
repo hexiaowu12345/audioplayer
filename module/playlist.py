@@ -4,7 +4,7 @@ from strings import get_str
 
 @command('ls',
          'ls [N] / ls -nN / ls -all : 查看播放列表（-nN=附近N首，-all=全部）',
-         aliases=('list', 'll'))
+         aliases=('list',))
 def cmd_ls(ctx, args):
     files = ctx.files
     if not files:
@@ -92,34 +92,43 @@ def _find_targets(ctx, name):
 
 
 @command('find',
-         'find <歌单名> <关键字> : 在歌单里搜（不填歌单名就搜当前歌单，纯数字按序号）',
-         aliases=('fd', '搜索'), group='basic')
+         'find [歌单名] <关键字> : 在歌单里搜（无歌单名参数时搜当前歌单，纯数字按编号）',
+         aliases=('fd',), group='basic')
 def cmd_find(ctx, args):
-    """find [歌单名] <关键字> —— 结果格式和 ls 一样：[序号] 文件名。"""
+    """find [歌单名] <关键字> —— 结果格式和 ls 一样：[编号] 文件名。"""
     if not args:
         print("  用法：find [歌单名] <关键字>")
         print("        find 在银河                搜当前歌单")
         print("        find 默认 在银河           搜默认（内置）歌单")
-        print("        find my\\ list 15          歌单名带空格用反斜杠转义")
-        print("        find 当前 15               纯数字 = 按序号查那一首")
+        print('        find "my list" 15          歌单名带空格：用引号包住')
+        print("        find my\\ list 15          或者：空格用反斜杠转义")
+        print('        find "在银河 另一边"       关键字带空格同样要加引号')
+        print("        find 当前 15               纯数字按编号查询")
         return None
 
-    # 第一个词是不是歌单名？（支持反斜杠转义的空格，dispatch 已经切好了）
+    # 参数已经被 dispatch 按引号 / 反斜杠切好了：一个词就是一个词。
+    #   find <关键字>            搜当前歌单
+    #   find <歌单名> <关键字>   搜指定歌单
+    # 带空格的歌单名 / 关键字必须自己加引号或反斜杠转义，空格不再并进名字。
+    if len(args) > 2:
+        print("✘ 参数太多：歌单名和关键字都只能各写一个词")
+        print("   带空格的请加引号，例如：find \"歌单 名\" \"关键 字\"")
+        return None
+
     name = ''
-    keyword = ''
-    if len(args) >= 2:
-        cand = ' '.join([args[0]])
-        if _pl.exists(args[0]) or cand in ('默认', 'default', '当前'):
+    keyword = args[-1]
+    if len(args) == 2:
+        if args[0] in ('默认', 'default', '当前') or _pl.exists(args[0]):
             name = args[0]
-            keyword = ' '.join(args[1:])
-    if not keyword:
-        keyword = ' '.join(args)
-        name = ''
+        else:
+            print("✘ 看不懂 %s：它既不是歌单名，后面又多了个词" % args[0])
+            print("   关键字带空格请加引号，照抄：find %s" % _q(' '.join(args)))
+            return None
 
     if name and name not in ('默认', 'default', '当前'):
         files = _pl.get_tracks(name)
         if not files:
-            print("✘ 歌单「%s」是空的，或者曲目在本机都找不到" % name)
+            print("[ 提示 ] 歌单「%s」是空的，或者曲目在本机都找不到" % name)
             return None
         fp = getattr(ctx, 'file_path', None)
         cur = files.index(fp) if fp in files else -1
@@ -138,8 +147,8 @@ def cmd_find(ctx, args):
 
     kw = keyword.strip()
     if not kw:
-        print("  要给个关键字，例如：find 在银河")
-        print("  只想看整张歌单的话用 ls -all，或先 pl <歌单名> 切过去再看")
+        print("  [ 提示 ] 需要关键字，例如：find 在银河")
+        print("  [ 提示 ] ls -all 查看所处歌单的全部歌曲 ")
         return None
 
     hits = []
@@ -156,13 +165,13 @@ def cmd_find(ctx, args):
     print()
     print("=" * 55)
     if hits:
-        print("🔍 在「%s」里搜到 %d 条（共 %d 首）: %s"
+        print("[ 提示 ] 在「%s」里搜到 %d 条（共 %d 首）: %s"
               % (label, len(hits), len(files), kw))
     else:
-        print("🔍 在「%s」里没搜到: %s（共 %d 首）" % (label, kw, len(files)))
+        print("[ 提示 ] 在「%s」里没搜到: %s（共 %d 首）" % (label, kw, len(files)))
     print("=" * 55)
     if not hits:
-        print("  换个关键字试试；纯数字会按序号查那一首")
+        print("   [ 提示 ] 换个关键字试试；纯数字会按编号查找哦")
         print("=" * 55)
         print()
         return None
@@ -172,9 +181,9 @@ def cmd_find(ctx, args):
         marker = NOW_MARK if i == cur else BLANK_MARK
         print(f" {marker}[{i + 1:>3}] {os.path.basename(files[i])}")
     if len(hits) > limit:
-        print("   … 还有 %d 条没显示（关键字再精确一点）" % (len(hits) - limit))
+        print("   … 还有 %d 条没显示（关键字或许再精确一点呢）" % (len(hits) - limit))
     print("=" * 55)
-    print("  提示：序号可以直接用 switch -n<序号> 跳转")
+    print("  [ 提示 ] 编号可以直接用 switch -n<编号> 跳转")
     print()
     return None
 
@@ -185,12 +194,47 @@ from utils import playlists as _pl
 
 # 列表里"当前这首"的记号。用 ▶ 而不是 ♬：♬ 留给提示符（♬ > ）用，
 # 长列表滚屏时两种 ♬ 撞在一起，分不清哪行是正在播放的。
-NOW_MARK = '▶ '
+NOW_MARK = '▶  '
 BLANK_MARK = '  '
 
 
+# 名字里"要特殊处理"的字符：引号、反斜杠（空格也算，见 _q）
+_SPECIAL_CHARS = ('"', "'", '\\')
+
+
+def _q(name):
+    """把名字写成"敲回去也不会被拆开"的样子（只在必要时才加引号）。
+
+    带空格 / 引号 / 反斜杠的歌单名、曲名，输入时必须用引号包住，或者用
+    反斜杠转义（写法和 Python、shell 完全一致）。这里把它还原成那种写法，
+    只用于提示信息，方便直接照抄。
+    """
+    s = str(name if name is not None else '')
+    if s and not any(c.isspace() or c in _SPECIAL_CHARS for c in s):
+        return s
+    return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def _one_name(tokens, usage=None):
+    """歌单名 / 曲名只吃一个词：带空格就必须加引号或用反斜杠转义。
+
+    以前是把多写的词用空格并进名字（"空格自动并入名字"），结果名字和后面
+    的参数分不开 —— pl show 我的 歌单 all 里到底哪个才是名字都有歧义。
+    现在一律不并：多写了词直接报错，并把应该怎么写给出来，不兼容旧写法。
+    返回名字（字符串）；报错时返回 None。
+    """
+    if len(tokens) == 1:
+        return tokens[0]
+    print("✘ 歌单名 / 曲名只能写一个词：带空格的请用引号包住，或用反斜杠转义")
+    if tokens:
+        print("   照抄：%s" % _q(' '.join(tokens)))
+    if usage:
+        print("   用法：%s" % usage)
+    return None
+
+
 def _parse_indexes(args):
-    """解析 -n1,3-5 形式的序号表达式，返回 1-based 列表；无参数返回 None。"""
+    """解析 -n1,3-5 形式的编号表达式，返回 1-based 列表；无参数返回 None。"""
     if not args:
         return None
     token = args[0]
@@ -246,7 +290,7 @@ def _show_tracks(name, show_all=False, current_file=None):
     print()
 
 
-@command('pl', 'pl [歌单名]     : 歌单：pl 名字 切换 / pl help 看用法', aliases=('pls',), group='pl')
+@command('pl', 'pl <歌单名>     : 歌单：pl "名字" 切换 / pl help 看用法', aliases=(), group='pl')
 def _pos_of(tok):
     """把 3 / -n3 / #3 解析成 int；不是位置写法返回 None。
 
@@ -402,7 +446,7 @@ def _do_add(ctx, target, src_pl, idx_tokens, at=None):
             return None
         src = _source_tracks(ctx, src_pl)
         if not src:
-            print("  ✘ 源歌单%s是空的或不存在" % ('「%s」' % src_pl if src_pl else '（默认）'))
+            print("  [ 警告 ] 源歌单%s是空的或不存在" % ('「%s」' % src_pl if src_pl else '（默认）'))
             return None
         paths = []
         for i in idxs:
@@ -413,7 +457,9 @@ def _do_add(ctx, target, src_pl, idx_tokens, at=None):
             return None
     else:
         if src_pl:
-            print("  ✘ 指定了源歌单就要给位置，例如：pl add %s %s 3" % (target, src_pl))
+            print("  [ 提示 ] 指定了源歌单还缺少位置喵，比如可以这么做：pl add %s %s 3"
+                  % (_q(target), _q(src_pl)))
+            print("     （歌单名带空格请加引号或反斜杠转义）")
             return None
         if not ctx.file_path:
             print(get_str("pl_nothing_playing"))
@@ -453,8 +499,8 @@ def cmd_playlist(ctx, args):
                     print("        · %s (%d 首)" % (nm, cnt))
                 if n_pl > 6:
                     print("        … 还有 %d 个" % (n_pl - 6))
-            print("   直接播那台某一份：pl play 1:歌单名   （路径会按文件名找回）")
-            print("   复制到本机      ：pl import 1 [歌单名] （同名的不会覆盖）")
+            print("   尝试播其他设备上的歌单：pl play 1:歌单名   （路径会按文件名找回）")
+            print("   复制到本机      ：pl import 1 <歌单名> （同名的不会覆盖）")
         print("=" * 55)
         print(get_str("pl_help_hint"))
         print()
@@ -472,7 +518,7 @@ def cmd_playlist(ctx, args):
 
     # 形式：pl <源歌单> <位置...> add <目标歌单> [@目标位置]
     if len(args) >= 4 and args[-2].lower() in ('add', 'a') and _looks_pos(args[1]):
-        src_name = ' '.join(args[:1])
+        src_name = args[0]      # 一个词就是一个名字：带空格请加引号
         pos_tokens = args[1:-2]
         target = args[-1]
         if not _pl.exists(src_name):
@@ -492,7 +538,11 @@ def cmd_playlist(ctx, args):
         if sub in ('默认', 'default'):
             print(get_str("pl_switch_default"))
             return ('play_default', None)
-        want = ' '.join(args).strip()
+        # 一个词就是一个名字：带空格请用引号包住（pl "我的 歌单"）
+        want = _one_name(args, 'pl <歌单名>')
+        if want is None:
+            return None
+        want = want.strip()
         real = _pl.find_existing(want)
         if real:
             print(get_str("pl_switch", name=real))
@@ -526,21 +576,22 @@ def cmd_playlist(ctx, args):
   pl mv <名字> -n5 1       把歌单第 5 首移到第 1 位（负数从末尾数，-1=最后一首）
   pl mv <名字> -n5 up|down 上移 / 下移，默认 1 位，可跟次数（up3）
   pl mv <名字> -n5 top|bottom  直接置顶 / 放到末尾
-  pl import [序号] [名字]  把"其他设备"的歌单导入到本机（自动跳过找不到的曲目）
+  pl import [编号] [名字]  把"其他设备"的歌单导入到本机（自动跳过找不到的曲目）
   pl <名字>                切换到该歌单（等同 pl play <名字>）
       · 歌单按设备分组（和扫描缓存一样），换设备/换存储卡后不会一进去就报
         "文件找不到"；切换前会检查曲目在不在，全丢会直接告诉你原因
   pl 默认                  切回内置的默认歌单
   pl play <名字>           用这个歌单作为当前播放列表
 
-  名字里可以有空格：
-    pl new phigros chapter9        直接写，空格会自动并入名字
-    pl new phigros\\ chapter9      或用反斜杠转义空格（更明确）
-    pl new "phigros chapter9"      或用引号
-    \\                            反斜杠本身写两个
-    名字里要包含引号：用 \" 或 \' 转义，例如
-      pl new He said \"hi\"        -> 名字 He said "hi"
-    不加转义的 " 会被当成"包围名字的引号"，只起分组作用、不进名字
+  名字里有空格：必须用引号包住，或用反斜杠转义（写法和 Python / shell 一样）
+    pl new "phigros chapter9"      用引号包住（推荐）
+    pl new phigros\\ chapter9       空格前加一个反斜杠；字面反斜杠写两个 \\
+    名字里要包含引号：用 \\" 或 \\' 转义，例如
+      pl new "He said \\"hi\\""      -> 名字 He said "hi"
+    不加转义的 " 只会被当成"包围名字的引号"，不进名字
+    · 歌单名 / 曲名一律只认一个词（引号里的一整段，或者转义后的那一个词）
+    · 直接敲 pl new phigros chapter9 会报错 —— 空格不再自动并进名字，
+      否则名字和后面的参数分不开（pl show 我的 歌单 all 到底哪个是名字？）
 ==================================================
 """)
         return None
@@ -549,8 +600,18 @@ def cmd_playlist(ctx, args):
         if not rest:
             print(get_str("pl_need_name"))
             return None
+        # pl show <名字> [all]：名字只写一个词，带空格必须加引号
         flags = [t for t in rest if t in ('all', '-all', '-a')]
-        name = ' '.join([t for t in rest if t not in ('all', '-all', '-a')])
+        names = [t for t in rest if t not in ('all', '-all', '-a')]
+        if not names and len(rest) == 1 and _pl.exists(rest[0]):
+            names = [rest[0]]      # 歌单真就叫 all / -all / -a：当名字用
+            flags = []
+        if not names:
+            print(get_str("pl_need_name"))
+            return None
+        name = _one_name(names, 'pl show <歌单名> [all]')
+        if name is None:
+            return None
         if not _pl.exists(name):
             print(get_str("pl_not_found", name=name))
             return None
@@ -562,7 +623,10 @@ def cmd_playlist(ctx, args):
         if not rest:
             print(get_str("pl_need_name"))
             return None
-        name = ' '.join(rest)          # phigros chapter9 这种带空格的名字直接支持
+        # 名字只写一个词：带空格必须用引号包住或用反斜杠转义
+        name = _one_name(rest, 'pl new <歌单名>')
+        if name is None:
+            return None
         if _pl.clean_name(name).casefold() in {r.casefold() for r in _pl.RESERVED_NAMES}:
             print(get_str("pl_reserved", name=name))
             return None
@@ -582,7 +646,9 @@ def cmd_playlist(ctx, args):
         if not rest:
             print(get_str("pl_need_name"))
             return None
-        name = ' '.join(rest)
+        name = _one_name(rest, 'pl del <歌单名>')
+        if name is None:
+            return None
         if _pl.delete(name):
             print(get_str("pl_deleted", name=name))
         else:
@@ -590,13 +656,14 @@ def cmd_playlist(ctx, args):
         return None
 
     if sub == 'rename':
-        if len(rest) < 2:
+        # 旧名 / 新名各写一个词：带空格必须加引号或用反斜杠转义
+        if len(rest) != 2:
             print(get_str("pl_rename_usage"))
+            print('  [ 提示 ] 旧名 / 新名各写一个词，带空格的请加引号，'
+                  '例如：pl rename "旧 名" "新 名"')
             return None
-        if rest[0].strip().casefold() in ('默认', 'default'):
-            print(get_str("pl_default_locked"))
-            return None
-        if ' '.join(rest).strip().casefold() in ('默认', 'default'):
+        if (rest[0].strip().casefold() in ('默认', 'default')
+                or rest[1].strip().casefold() in ('默认', 'default')):
             print(get_str("pl_default_locked"))
             return None
         if _pl.rename(rest[0], rest[1]):
@@ -664,7 +731,7 @@ def cmd_playlist(ctx, args):
             return None
         src = indexes[0]
 
-        # 跳过序号本身，取出目标参数
+        # 跳过编号本身，取出目标参数
         consumed = 1
         if pos_args[0].startswith('-n') and len(pos_args[0]) == 2:
             consumed = 2
@@ -706,25 +773,25 @@ def cmd_playlist(ctx, args):
         val = (args[1].strip().lower() if len(args) > 1 else '')
         if val in ('on', '开', 'show'):
             _pl.show_other_default(True)
-            print("✔ 列表里会显示「其他设备的歌单」（只读，不会影响本机数据）")
+            print("[ 提示 ] 列表里会显示「其他设备的歌单」( 只读 )")
             return None
         if val in ('off', '关', 'hide'):
             _pl.show_other_default(False)
-            print("✔ 已隐藏「其他设备的歌单」：列表里只看得到本机的")
-            print("  数据仍然隔离保存在同一个文件里，想看时 pl other on")
+            print("[ 提示 ] 已隐藏「其他设备的歌单」：列表仅本机可见")
+            print(" pl other on 恢复显示")
             return None
         cur = '显示' if _pl.show_other_default() else '隐藏'
         print("  其他设备的歌单：%s" % cur)
-        print("  用法：pl other off（隐藏，只看本机）/ pl other on（显示，只读）")
+        print("  用法：pl other off（隐藏其他设备）/ pl other on（显示，只读）")
         return None
 
     if sub in ('import', '导入'):
         others = _pl.other_devices()
         if not others:
-            print("  没有其他设备的歌单（当前文件里只有本机这一组）")
+            print("  [ 提示 ] 没有其他设备的歌单")
             return None
         if not _pl.show_other_default():
-            print("  （提示：你关掉了「显示其他设备」，但导入功能不受影响）")
+            print("  （提示：已关闭「显示其他设备」，但导入功能不受影响）")
         if not rest:
             print("  可导入的设备：")
             for i, (key, n_pl, n_tr, ratio) in enumerate(others, 1):
@@ -736,27 +803,32 @@ def cmd_playlist(ctx, args):
         try:
             idx = int(rest[0]) - 1
         except ValueError:
-            print("✘ 第一个参数要写序号，例如 pl import 1")
+            print("[ 提示 ] 第一个参数要写编号，例如 pl import 1")
             return None
         if not (0 <= idx < len(others)):
-            print("✘ 序号超范围（一共 %d 个）" % len(others))
+            print("[ 警告 ] 编号超范围（一共 %d 个）" % len(others))
             return None
         key = others[idx][0]
-        only = rest[1] if len(rest) > 1 else None
+        only = None
+        if len(rest) > 1:          # 名字只写一个词：带空格请加引号
+            only = _one_name(rest[1:], 'pl import <序号> [歌单名]')
+            if only is None:
+                return None
         print("  正在按文件名匹配本机曲目…（首次会扫一遍音乐目录，稍等）")
         n, moved, missing, conflicts = _pl.import_from(key, only)
         if n:
-            print("✔ 已导入 %d 个歌单到本机" % n)
+            print("[ 扫描器 ] 已导入 %d 个歌单到本机" % n)
             if moved:
                 print("  其中 %d 首：原路径不存在，按文件名找回了" % moved)
             if missing:
                 print("  还有 %d 首在本机确实找不到，已跳过" % missing)
             print("  用 pl 看看列表")
         if conflicts:
-            print("  ⚠️ 这些歌单本机已经有同名的一份，没有覆盖（两台可以同名共存）：")
+            print("  [ 提示 ] 这些歌单本机已经有同名的一份（两台可以同名共存）：")
             for nm in conflicts:
                 print("     · %s" % nm)
-            print("     想直接听那台的那份：pl play %d:%s" % (idx + 1, conflicts[0]))
+            print("     想直接听那台的那份：pl play %s"
+                  % _q('%d:%s' % (idx + 1, conflicts[0])))
         else:
             print("  没有可导入的内容（源歌单是空的？）")
         return None
@@ -765,7 +837,11 @@ def cmd_playlist(ctx, args):
         if not rest:
             print(get_str("pl_need_name"))
             return None
-        _want = ' '.join(rest).strip()      # 歌单名里可以有空格
+        # 歌单名只写一个词：带空格必须加引号（pl play "我的 歌单"）
+        _want = _one_name(rest, 'pl play <歌单名>')
+        if _want is None:
+            return None
+        _want = _want.strip()
         # 形式：pl play 1:歌单名 —— 直接播"第 1 台设备"上的那一份（两台可同名）
         if ':' in _want:
             _idx_s, _, _nm = _want.partition(':')
@@ -773,16 +849,16 @@ def cmd_playlist(ctx, args):
                 others = _pl.other_devices()
                 _i = int(_idx_s) - 1
                 if not (0 <= _i < len(others)):
-                    print("✘ 设备序号超范围（一共 %d 台）" % len(others))
+                    print("[ 警告 ] 设备编号超范围（一共 %d 台）" % len(others))
                     return None
                 _key = others[_i][0]
                 _real = _pl.find_existing(_nm, _key)
                 if not _real:
-                    print("✘ 第 %d 台设备上没有歌单「%s」" % (_i + 1, _nm))
+                    print("[ 警告 ] 第 %d 台设备上没有歌单「%s」" % (_i + 1, _nm))
                     return None
                 _tracks = _pl.get_tracks(_real, device_key=_key)
                 if not _tracks:
-                    print("✘ 「%s」在那台设备上的曲目在本机一个都找不到" % _real)
+                    print("[ 提示 ] 「%s」无法找到任何一个与本机匹配的曲目" % _real)
                     return None
                 print("  正在按文件名把「%s」的曲目对回本机…" % _real)
                 print("  （%d 首可用；设备：%s）" % (len(_tracks), _key.split('::')[-1]))
@@ -798,8 +874,8 @@ def cmd_playlist(ctx, args):
         alive, total = _pl.missing_count(real)
         if alive == 0:
             if total:
-                print("⚠️ 歌单「%s」里的 %d 首曲目在当前设备上都找不到。" % (real, total))
-                print("   多半是从别的设备/别的存储卡路径迁移过来的（路径对不上）。")
+                print("[ 警告 ] 歌单「%s」里的 %d 首曲目在当前设备上都找不到呢。" % (real, total))
+                print("   可能是从别的设备/别的存储卡路径迁移过来的。")
                 print("   可以：pl show %s 看看原始路径；或者 pl import 从其他设备那份里导入一份。"
                       % real)
             else:

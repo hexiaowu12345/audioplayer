@@ -225,6 +225,10 @@ def _install_exit_handlers():
         return
     _handlers_installed['v'] = True
     atexit.register(_kill_all_sinks, 'atexit')
+    try:
+        atexit.register(release_usb_lock)
+    except Exception:
+        pass
     for name in ('SIGTERM', 'SIGHUP', 'SIGINT'):
         sig = getattr(signal, name, None)
         if sig is None:
@@ -272,7 +276,7 @@ def kill_termux_usb_wrappers():
 
 
 def release_all(verbose=False, wait=0.4):
-    """把 USB 独占彻底收干净（= set-usb off + set-usb cleanup 两件事合一）。
+    """把 USB 独占彻底收干净（= audio-usb off + audio-usb cleanup 两件事合一）。
 
     实测只做 off 不够：走 termux-usb 的包装进程可能还拿着设备 fd，
     系统那头会认为接口仍被占用；必须把包装进程也清掉才算干净。
@@ -306,7 +310,7 @@ def release_all(verbose=False, wait=0.4):
         # 说明：有时候 termux-usb 包装的 cmdline 里就带着 usbsink 路径，
         # 会被 sweep_sinks 一并清掉（所以 wrappers 计数可能是 0，但其实已经干净了）
         cleaned = info['sinks'] or info['wrappers']
-        print('  [USB] 已关闭独占设置；%s'
+        print('  [ USB ] 已关闭独占设置；%s'
               % ('残留的独占进程/包装已清理' if cleaned else '没有残留进程'))
     return info
 
@@ -339,6 +343,11 @@ RATES = (44100, 48000, 96000, 192000, 384000)
 #   volume_mode     hw = 用硬件音量（50 刻度） / sw = 用软件音量
 #   volume_step     0~50，每格 2%，只在 hw 模式生效
 VOLUME_STEPS = 50
+# 没有配置时的默认音量（格数）：20/50 = 40%，和 dacprofiles.DEFAULT_DEVICE_SETTINGS 对齐。
+# 以前这里的缺省是 VOLUME_STEPS(=50) → 相当于 100%，
+# 于是"user_data 被删掉 / 全新安装"后：vol 显示 100%、通知显示 100%，
+# 起播时还会把这个 100% 写回系统 STREAM_MUSIC，一开播就炸音量（2026-12-14 实测）。
+DEFAULT_VOLUME_STEP = 20
 
 # ==================== 平台能力（缺什么就降级什么，不抛异常） ====================
 IS_WINDOWS = sys.platform.startswith('win')
@@ -354,16 +363,22 @@ _SIG_CONT = getattr(signal, 'SIGCONT', None)
 
 
 def platform_note():
-    """给用户看的一句话平台说明。"""
+    """给用户看的一句话平台说明。
+
+    注意：桌面上"usbfs 直连"用不了，但【独占照样可用】—— 走的是 mpv 的
+    WASAPI 独占（Windows）/ ALSA hw: 直通（Linux）。以前这里写死
+    "Windows（USB 独占不可用，走系统混音输出）"，于是 sys-compat 一屏里
+    上一行说"独占不可用"、下一行又说"独占输出可用"，自己打自己。
+    """
     if IS_ANDROID and HAS_TERMUX_USB:
         return 'Termux（无 root，usbfs 独占可用）'
     if IS_WINDOWS:
-        return 'Windows（USB 独占不可用，走系统混音输出）'
+        return 'Windows（WASAPI 独占可用，硬件音量走 pycaw）'
     if IS_MACOS:
-        return 'macOS（USB 独占不可用，走系统混音输出）'
+        return 'macOS（CoreAudio 独占暂未实现，只走系统输出）'
     if IS_ANDROID:
         return 'Android/Termux（缺 termux.usb 接口，独占不可用）'
-    return 'Linux（USB 独占需要 termux-usb，非 Termux 环境不可用）'
+    return 'Linux（ALSA hw: 直通独占可用；usbfs 直连是 Termux 专有）'
 
 
 def usb_supported():
@@ -434,7 +449,7 @@ def current_dac_name():
     # 兜底：直接从拓扑缓存里读产品名。
     # 这里【不能】调 get_profile()：那条路是
     #   get_profile → pick_device → _settings → current_dac_name
-    # 绕回来就无限递归（v1.4.0 的启动崩溃就是这么来的）。
+    # 绕回来就无限递归（v1.5.0_cli 的启动崩溃就是这么来的）。
     try:
         d = load_profiles()
         prof = (d.get('profiles') or {}).get(key) or {}
@@ -454,9 +469,11 @@ def caps_hint_for(key):
         prof = (d.get('profiles') or {}).get(key)
         if not isinstance(prof, dict) or not valid_profile(prof):
             return None
-        return {k: prof.get(k) for k in
+        hint = {k: prof.get(k) for k in
                 ('vid', 'pid', 'product', 'uac2', 'ac_iface', 'as_iface', 'ep_out',
-                 'clock_id', 'unit_id', 'has_volume', 'capture_iface', 'alts')}
+                 'clock_id', 'unit_id', 'has_volume', 'capture_iface', 'alts',
+                 'rates', 'bit_depths', 'rate_source')}
+        return hint
     except Exception:
         return None
 
@@ -695,7 +712,7 @@ BITS_FLEX = 'f32'          # "32bit 灵活"：能送 32 就送，不行自动降
 def get_bits_lock():
     """强制输出位深。
 
-    返回 0（跟随源文件）/ 16 / 24 / 32 / 'f32'（32bit 灵活：float32 计算精度，
+    返回 （跟随源文件）/ 16 / 24 / 32 / 'f32'（32bit 灵活：float32 计算精度，
     设备能收 32 bit 直送，收不了就自动降到 24 或 16）。
     """
     v = _settings().get('usb_bits_lock')
@@ -734,7 +751,7 @@ def bits_lock_note():
     """给界面用的一句话。"""
     v = get_bits_lock()
     if v == BITS_FLEX:
-        return '32 bit 灵活（float32 精度，设备收不了就自动降 24/16）'
+        return 'float32 精度计算，设备不支持会降级为 24/16 bit）'
     return ('%d bit（锁定）' % v) if v else '跟随源文件'
 
 
@@ -815,21 +832,21 @@ def volume_mode_note(live_usb=None):
         if live_usb is False:
             why = '当前没有在跑 USB 独占'
         elif not load_config().get('enabled'):
-            why = '没开 USB 独占'
+            why = '未开启 USB 独占'
         elif not (st.get('usb_device') or st.get('ex_device')):
-            why = '还没记住过 USB 设备（插上后跑一次 usb probe）'
+            why = '该 USB 设备暂未探测（请执行一次 audio-usb probe）'
         else:
             why = '当前设备没有可用的硬件音量单元'
     except Exception:
-        why = '当前用不了硬件音量'
+        why = '当前无法使用硬件音量'
     return '软件音量（%s，已自动回落）' % why
 
 
 def get_volume_step():
     try:
-        v = int(_settings().get('volume_step', VOLUME_STEPS))
+        v = int(_settings().get('volume_step', DEFAULT_VOLUME_STEP))
     except Exception:
-        v = VOLUME_STEPS
+        v = DEFAULT_VOLUME_STEP
     return max(0, min(VOLUME_STEPS, v))
 
 
@@ -913,7 +930,12 @@ def known_rates():
 
 
 def mark_rate_ok(hz):
-    """某档采样率确实放出声音了，记下来，下次不用再猜。"""
+    """【已停用，只为兼容旧调用保留】某档采样率播放成功就记进 usb_known_rates。
+
+    现在 DAC 能力只认 dac_caps.json 的实测值：这个接口会把"用户硬切到设备不支持
+    的档位"也记成能力（dac_profiles.json 里那串 44100/48000 就是这么来的），
+    所以调用点（core/player.py）已经删掉，不要再用它补能力。
+    """
     hz = int(hz or 0)
     if hz <= 0:
         return
@@ -965,6 +987,23 @@ def clear_bad_rates():
     except Exception:
         pass
     return []
+
+
+def lowcpu_enabled():
+    """"省 CPU 模式"：≤48k 时改回 1ms 一大包（1000 包/秒）。默认关。
+
+    默认用微帧（8000 包/秒）：8 个微帧槽填满，丢一个包只损 125us，听不出来；
+    1ms 大包是 8 倍突发，一受干扰就丢整整 1ms，而且 48k 时正好顶满 mps
+    （这台 CX31993 会不认）。只有系统实在忙不过来才开：usb lowcpu on
+    """
+    try:
+        return bool(_settings().get('usb_lowcpu'))
+    except Exception:
+        return False
+
+
+def set_lowcpu(on):
+    return bool(_patch_settings({'usb_lowcpu': bool(on)}))
 
 
 def get_micro_hz():
@@ -1169,8 +1208,8 @@ def should_try_usb():
     if not ok:
         if not _NOTICE_ONCE['usb_unsupported']:
             _NOTICE_ONCE['usb_unsupported'] = True
-            print('[USB] ' + why)
-            print('[USB] 本次运行改用系统输出（独占设置仍保留，回到 Termux 自动生效）')
+            print('[ USB ] ' + why)
+            print('[ USB ] 本次运行改用系统输出（独占设置仍保留，回到 Termux 自动生效）')
         return False
     return True
 
@@ -1326,26 +1365,26 @@ def ensure_ready(verbose=True, allow_install=True):
         ok_apt, tail = _apt_install(missing_pkgs)
         if not ok_apt:
             if verbose:
-                print('  ✘ apt 安装失败：%s' % (tail or '未知原因'))
+                print('  [ 错误 ] apt 安装失败：%s' % (tail or '未知原因'))
                 print('    可以自己下 libusb 后手动放好：')
                 print('      · 装好 libusb 后：apt install %s' % PKG_LIBUSB)
                 print('      · 或把 libusb-1.0.so 放进 %s' % LIB_DIR)
                 print('      · 预编译产物也可以直接从仓库 bin/%s/ 拿对应架构那份'
                       % abi_name())
-                print('    USB 独占这次先不用，播放继续走系统输出（不影响出声）。')
+                print('    暂时停止 USB 独占操作，播放继续走系统输出。')
             return False, 'apt 安装 %s 失败' % '、'.join(missing_pkgs)
         if verbose:
-            print('  ✓ 装好了：%s' % '、'.join(missing_pkgs))
+            print('  ✓ 安装完成：%s' % '、'.join(missing_pkgs))
 
     # 产物缺了才编译；产物都在、只是缺库的时候不重编（省时间，也不折腾）
     if need_build:
         ok_build, note = auto_build(verbose=verbose)
         if not ok_build:
             if verbose:
-                print('  ✘ 编译失败：%s' % note)
+                print('  [ 错误 ] 编译失败：%s' % note)
                 print('    也可以直接用仓库里预编译好的 bin/%s/（换手机时随项目一起拷过来即可）'
                       % abi_name())
-                print('    USB 独占这次先不用，播放继续走系统输出（不影响出声）。')
+                print('    暂时停止 USB 独占操作，播放继续走系统输出。')
             return False, '编译失败：%s' % note
 
     ok2, why2 = have_tools()
@@ -1488,6 +1527,127 @@ DEFAULT_PROFILE = {
 }
 
 
+CAPS_FILE = os.path.join(_ROOT, 'user_data', 'dac_caps.json')
+
+
+def load_caps_cache():
+    """读 user_data/dac_caps.json（dac_caps.py 现场测出来的能力）。
+
+    这是「DAC 能力」的唯一实测来源：时钟源 GET_RANGE / 格式描述符 / UAC1 端点区间。
+    返回 {vid:pid: {'rates': [...], 'bit_depths': [...], 'rate_source': str,
+                    'not_verified': [...]}}
+    """
+    try:
+        with open(CAPS_FILE, 'r', encoding='utf-8') as f:
+            d = json.load(f)
+    except Exception:
+        return {}
+    out = {}
+    for key, dev in (d.get('devices') or {}).items():
+        caps = (dev or {}).get('caps') or {}
+        try:
+            rates = sorted({int(r) for r in (caps.get('rates') or []) if int(r) > 0})
+        except Exception:
+            rates = []
+        try:
+            bits = sorted({int(b) for b in (caps.get('bit_depths') or []) if int(b) > 0})
+        except Exception:
+            bits = []
+        if rates or bits:
+            out[str(key).lower()] = {
+                'rates': rates, 'bit_depths': bits,
+                'rate_source': caps.get('rate_source') or 'dac_caps',
+                'not_verified': list(caps.get('not_verified') or []),
+            }
+    return out
+
+
+_caps_synced = {'v': False}
+
+
+def sync_caps_to_profiles():
+    """把 dac_caps.json 的实测能力抄进 usb_devices.json / dac_profiles.json。
+
+    幂等、一个进程只跑一次；没有 dac_caps.json 就什么都不做。
+      usb_devices.json  -> profiles[vid:pid] 加 rates / bit_depths / rate_source
+                           （整体格式不变，只是多了这几个字段）
+      dac_profiles.json -> caps 里同步一份，并把 usb_known_rates 纠正成实测值
+                           （那里原来被"播成功就记住"的逻辑写脏了）
+    """
+    if _caps_synced['v']:
+        return
+    _caps_synced['v'] = True
+    cache = load_caps_cache()
+    if not cache:
+        return
+    try:
+        d = load_profiles()
+        dirty = False
+        for key, c in cache.items():
+            prof = (d.get('profiles') or {}).get(key)
+            if not isinstance(prof, dict):
+                continue
+            _src = c.get('rate_source') or 'dac_caps'
+            if (prof.get('rates') != c['rates']
+                    or prof.get('bit_depths') != c['bit_depths']
+                    or prof.get('rate_source') != _src
+                    or prof.get('rates_source') != _src):
+                prof['rates'] = c['rates']
+                prof['bit_depths'] = c['bit_depths']
+                prof['rate_source'] = c.get('rate_source') or 'dac_caps'
+                prof['rates_source'] = prof['rate_source']
+                dirty = True
+        if dirty:
+            save_profiles(d)
+    except Exception:
+        pass
+    try:
+        from utils import dacprofiles
+        for key, c in cache.items():
+            dev = dacprofiles.get_device(key)
+            if not dev:
+                continue
+            caps = dict(dev.get('caps') or {})
+            if (caps.get('rates') != c['rates']
+                    or caps.get('bit_depths') != c['bit_depths']):
+                caps['rates'] = c['rates']
+                caps['bit_depths'] = c['bit_depths']
+                caps['rate_source'] = c.get('rate_source') or 'dac_caps'
+                dacprofiles.save_caps(key, caps)
+            st = dacprofiles.get_settings(key) or {}
+            if st.get('usb_known_rates') != c['rates']:
+                dacprofiles.patch_settings(key, {'usb_known_rates': c['rates']})
+    except Exception:
+        pass
+
+
+def _with_caps(prof):
+    """把实测能力（rates / bit_depths）并进档案；没有实测数据就原样返回。
+
+    并进去之后 device_caps() 里 profile['rates'] 直接命中，
+    能力就是「实测值」，而不是描述符上限 + 猜。
+    """
+    if not isinstance(prof, dict):
+        return prof
+    key = (profile_key(prof) or '').lower()
+    if not key:
+        return prof
+    c = load_caps_cache().get(key)
+    if not c:
+        return prof
+    out = dict(prof)
+    if c.get('rates'):
+        out['rates'] = list(c['rates'])
+        out['rates_source'] = c.get('rate_source') or 'dac_caps'
+    if prof.get('rate_source') and not out.get('rates_source'):
+        out['rates_source'] = prof.get('rate_source')
+    if c.get('bit_depths'):
+        out['bit_depths'] = list(c['bit_depths'])
+    if c.get('not_verified'):
+        out['rates_not_verified'] = list(c['not_verified'])
+    return out
+
+
 def load_profiles():
     """读取拓扑缓存：{'profiles': {vid:pid: profile}, 'paths': {路径: vid:pid}}"""
     try:
@@ -1559,17 +1719,17 @@ def _explain_failure(text):
                 '装上就好：apt install libusb（或 pkg install libusb）；'
                 '实在装不了，把 libusb-1.0.so 放进 %s 也行。' % LIB_DIR)
     if 'no such device' in low:
-        return ('设备句柄失效：设备在列表里，但系统不让 open。'
-                '多半是上一次独占断开时系统没放开，把 USB 声卡拔下来再插上就好；'
-                '插上后先跑 usb test，成功再 usb on。')
+        return ('设备句柄失效：设备在列表里，但系统拒绝 open。'
+                '可能是上一次独占断开时系统没放开，把 USB 声卡拔下来再插上就好；'
+                '插上后先跑 audio-usb test，成功再 audio-usb on。')
     if 'permission denied' in low or '权限' in (text or ''):
-        return '权限不足：请在弹窗里点【确定】（如果没弹窗，用 usb test 触发一次）'
+        return '权限不足：请在弹窗里点【确定】（如果没弹窗，用 audio-usb test 触发一次）'
     if 'too many arguments' in low:
         return '参数传递出错（内部问题，请看上面原始输出）'
     if 'busy' in low or '占用' in (text or ''):
-        return '设备被别的程序占用：先 usb off / 退出其它播放器，再拔插一次'
+        return '设备被别的程序占用：先 audio-usb off / 退出其它播放器，再拔插一次'
     if not text:
-        return '没有任何输出（termux-api 没响应？确认 Termux:API 应用已安装）'
+        return '没有任何输出（termux-api 无响应？请检查环境是否完整喵）'
     return text.strip().splitlines()[-1][:120]
 
 
@@ -1593,6 +1753,13 @@ def _profile_from_text(text, device=None, save=True):
         d = load_profiles()
         key = profile_key(prof)
         if key:
+            # usbprobe 的 JSON 只有拓扑、没有能力字段；直接覆盖会把 probe_caps()
+            # 写进去的 rates/bit_depths 冲掉（2026-12-14 实测：usb probe 之后
+            # 能力又退回 descriptor，于是又出现"按源采样率瞎试"）
+            old = (d.get('profiles') or {}).get(key) or {}
+            for k in ('rates', 'bit_depths', 'rate_source', 'rates_source'):
+                if k in old and k not in prof:
+                    prof[k] = old[k]
             d['profiles'][key] = prof
         if device:
             d['paths'][device] = key or device
@@ -1674,8 +1841,12 @@ def remember_caps(profile=None):
         return False
 
 
-def get_profile(device=None):
+def _get_profile_raw(device=None):
     """取设备拓扑：路径缓存 -> VID:PID 缓存 -> 兜底档案（带 _source 标记）。"""
+    try:
+        sync_caps_to_profiles()          # 每进程一次：把实测能力抄进两份 json
+    except Exception:
+        pass
     dev = device or pick_device()
     d = load_profiles()
     key = (d.get('paths') or {}).get(dev) if dev else None
@@ -1712,6 +1883,11 @@ def get_profile(device=None):
     return _tagged(DEFAULT_PROFILE, 'default')
 
 
+def get_profile(device=None):
+    """对外的 get_profile：拿到拓扑后把实测能力（rates/bit_depths）并进去。"""
+    return _with_caps(_get_profile_raw(device))
+
+
 def _alt_of(profile, bits):
     """在档案的 alt 表里找对应位深的设置，找不到返回 None。"""
     want = bits // 8
@@ -1728,25 +1904,41 @@ def mps_for(profile, bits):
     return ALT_MPS.get(bits // 8, 0)
 
 
+def _pkts_per_sec(profile=None):
+    """每秒多少包：UAC2 走微帧档是 8000（125us 一包），否则 1000（1ms 一包）。
+
+    以前一律按 1000 算，于是 CX31993 的 alt3（mps 384 / 32bit）被算成
+    "上限 48000 Hz"，fits(384000) 也判 False —— 可微帧档下它确实能跑 384k。
+    """
+    try:
+        if isinstance(profile, dict) and profile.get('uac2') and get_micro_hz() > 1000:
+            return 8000
+    except Exception:
+        pass
+    return 1000
+
+
 def max_rate_for(bits_bytes, ch=2, profile=None):
     mps = mps_for(profile or DEFAULT_PROFILE, bits_bytes * 8)
     if not mps:
         return 0
-    return mps * 1000 // (ch * bits_bytes)
+    return mps * _pkts_per_sec(profile) // (ch * bits_bytes)
 
 
 def fits(rate, bits, ch=2, profile=None):
     mps = mps_for(profile or DEFAULT_PROFILE, bits)
     if not mps or rate <= 0:
         return False
-    return rate * ch * (bits // 8) <= mps * 1000
+    return rate * ch * (bits // 8) <= mps * _pkts_per_sec(profile)
 
 
 # 直连(usbfs)下设备只认的采样率。写在这里而不是 usb_devices.json，
 # 因为那个文件是 usbprobe 自动生成的，每次探测都会把自定义字段覆盖掉。
-USB_ONLY_RATES = {
-    '06cb:1594': [44100],   # 老款 CX31993：1ms 粒度下只认 44.1k（微帧档不受限）
-}
+# 这里曾经写死 '06cb:1594': [44100]（老款 CX31993 在 1ms 粒度下只认 44.1k）。
+# 那是"没能力表时靠猜"的补丁：实测（dacdesc/时钟源 GET_RANGE）这颗设备 8 档都能跑，
+# 1ms 粒度下 44.1k/48k 也都塞得进包长。既然现在有 dac_caps.json 提供真实能力表，
+# 这条硬编码只会把 8 档压成 1 档，故清空；机制本身保留（可在设置里手工指定）。
+USB_ONLY_RATES = {}
 
 
 def device_only_rates(profile):
@@ -1767,6 +1959,11 @@ def device_only_rates(profile):
 
 
 STD_RATES = [44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000]
+
+# usb rate 菜单里的“全档位”（PCM 常见档，从 8k 到 384k）。
+# 和 dacdesc.py 的 COMMON_RATES 对齐；菜单里会按本机 DAC 能力打 ✔/✘。
+RATE_MENU = (8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 64000,
+             88200, 96000, 128000, 176400, 192000, 256000, 352800, 384000)
 
 
 def device_caps(profile=None):
@@ -1800,21 +1997,19 @@ def device_caps(profile=None):
             rates = sorted({int(r) for r in rates if int(r) > 0})
         except Exception:
             rates = []
-        source = 'clock-range'
+        source = profile.get('rates_source') or 'clock-range'
     else:
         # 描述符只能推出上限，推不出"到底支持哪几档"。
-        # 约定：默认只认 48kHz（最低标准）；实测播放成功过的采样率会被记住，
-        # 下次自动加进来，于是"只有 48k 的设备"不会被硬送 44.1k，
-        # 而"支持 44.1k 的设备"在成功一次之后也不会再被重采样。
+        # 约定：只认 48kHz（最低标准）。
+        # 注意：不再用 "usb_known_rates（播放成功过的档位）" 去补全能力 ——
+        # 用户硬切到设备不支持的速率也能"播起来"（其实没声/撕裂），
+        # 那一版把 44100/48000 全记进能力表，能力就成了摆设。
+        # 现在能力只有两个来源：dac_caps.json 的实测值 / 描述符能推出来的部分。
         ceiling = max(max_rate.values()) if max_rate else 0
-        bad = known_bad_rates()
-        got = [r for r in known_rates() if (not ceiling or r <= ceiling) and r not in bad]
-        if ceiling >= 48000:
-            rates = sorted(set(got) | {48000})
-        elif ceiling > 0:
-            rates = sorted(set(got) | {ceiling})
+        if ceiling >= 48000 or ceiling <= 0:
+            rates = [48000]
         else:
-            rates = got
+            rates = [int(ceiling)]
 
     if not bits or not rates:
         # 设备没给出可用信息：按最低标准走，后面出问题就不是播放器的锅了
@@ -1841,18 +2036,23 @@ def pick_bits(caps, src_bits=0):
 
 
 def pick_rate(caps, want=0, allow_upsample=True):
-    """选采样率：源在支持列表里就用源；否则取最接近的；没信息就 48000。"""
-    rates = caps.get('rates') or [48000]
+    """选采样率：源的采样率在支持表里就用源；否则【就近原则】取最接近的一档。
+
+    就近 = 绝对差最小；并列取低的那档（少插值、少带宽）。
+    例：设备只有 48000，源 44100 -> 48000（升频）；
+        设备有 48000/96000，源 88200 -> 96000（离 78 比离 402 近）。
+    allow_upsample=False 时只在"不高于源"的档里挑（老行为，给特殊场景留的）。
+    """
+    rates = sorted(int(r) for r in (caps.get('rates') or [48000]))
     want = int(want or 0)
-    if want and want in rates:
+    if not want:
+        return 48000 if 48000 in rates else rates[0]
+    if want in rates:
         return want
-    if want:
+    if not allow_upsample:
         lower = [r for r in rates if r <= want]
-        if lower:
-            return max(lower)
-        if allow_upsample:
-            return min(rates)
-    return 48000 if 48000 in rates else rates[0]
+        return max(lower) if lower else rates[0]
+    return min(rates, key=lambda r: (abs(r - want), r))
 
 
 def _apply_bits_lock(rate, bits, ch, profile, caps, notes):
@@ -1872,24 +2072,24 @@ def _apply_bits_lock(rate, bits, ch, profile, caps, notes):
             if rate and not fits(rate, cand, ch, profile):
                 continue
             if cand == 32:
-                notes.append('位深 32 bit 灵活模式：按 32 bit 直送'
+                notes.append('float 32 精度模式：按 32 bit 直送'
                              '（float32 计算精度，不额外做数值转换）')
             elif cand < 32:
-                notes.append('位深 32 bit 灵活模式：这枚设备/端点给不了 32 bit，'
+                notes.append('float 32 精度模式：这枚设备/端点给不了 32 bit，'
                              '已按 %d bit 输出' % cand)
             return cand
-        notes.append('位深 32 bit 灵活模式：连 %d bit 都装不下，按 %d bit 输出'
+        notes.append('float 32 精度模式：无法使用 %d bit 输出，按 %d bit 输出'
                      % (min(have), min(have)))
         return min(have)
     cand = want
     if cand not in have:
         lower = [b for b in have if b <= cand]
         cand = max(lower) if lower else min(have)
-        notes.append('位深锁定 %d bit，这枚设备没有这一档，改用 %d bit' % (want, cand))
+        notes.append('位深锁定 %d bit，该设备不支持 %d 输出，已锁定 %d bit' % (want, want, cand))
     if rate and not fits(rate, cand, ch, profile):
         lower = [b for b in have if b < cand and fits(rate, b, ch, profile)]
         if lower:
-            notes.append('位深锁定 %d bit，%d Hz 下端点装不下，已降到 %d bit'
+            notes.append('位深锁定 %d bit，%d Hz 下端点设备不支持，已降到 %d bit'
                          % (want, rate, max(lower)))
             cand = max(lower)
         else:
@@ -1927,9 +2127,13 @@ def choose_format(src_rate=0, src_bits=0, ch=2, perfect=None, profile=None, info
     if caps['source'] == 'default':
         notes.append('设备没有报告位深/采样率，按最低标准 16bit / 48000Hz 输出')
     else:
+        # 「最高」用实测能力表里的最大值；没有能力表才退回端点反推的上限
+        # （端点反推是按 1ms 粒度算的，高速设备的微帧档能翻 8 倍，会低估）
+        _top = max(caps['rates']) if caps.get('rates') else max(
+            caps['max_rate'].values() or [0])
         notes.append('设备能力：%s bit，最高 %d Hz（来源：%s）'
-                     % ('/'.join(str(b) for b in caps['bits']),
-                        max(caps['max_rate'].values() or [0]), caps['source']))
+                     % ('/'.join(str(b) for b in caps['bits']), _top,
+                        caps['source']))
 
     if perfect is None:
         perfect = perfect_enabled()
@@ -1939,7 +2143,14 @@ def choose_format(src_rate=0, src_bits=0, ch=2, perfect=None, profile=None, info
     if lock:
         if rate and rate != lock:
             notes.append('采样率被锁定在 %d Hz（源 %d Hz，会重采样/轻微变速）'
-                         '——想跟随源文件就输入 usb rate auto' % (lock, rate))
+                         '——想跟随源文件就输入 audio-usb rate auto' % (lock, rate))
+        _caps_rates = caps.get('rates') or []
+        if _caps_rates and lock not in _caps_rates:
+            # 优先级：用户指定 > DAC 能力。命令层已经警告并让用户回车确认过，
+            # 这里再留一条记录，方便回看"当时为什么这么送"。
+            notes.append('注意：%d Hz 不在设备声明的能力里（%s），'
+                         '切换后可能导致声音撕裂甚至无声，如遇问题请关闭锁定: audio-usb rate auto'
+                         % (lock, '/'.join(str(r) for r in _caps_rates)))
         rate = lock
     else:
         # 设备只吃固定几档的兜底（目前只有这枚尾巴在 1ms 粒度下需要）
@@ -1953,7 +2164,7 @@ def choose_format(src_rate=0, src_bits=0, ch=2, perfect=None, profile=None, info
                 only = []
             if rate and only and rate not in only:
                 tgt = 48000 if 48000 in only else only[0]
-                notes.append('设备直连只支持 %s，%d Hz 已重采样为 %d Hz 输出'
+                notes.append('设备直连仅支持 %s，%d Hz 已重采样为 %d Hz 输出'
                              % ('/'.join(str(x) for x in only), rate, tgt))
                 rate = tgt
         elif rate:
@@ -1970,7 +2181,7 @@ def choose_format(src_rate=0, src_bits=0, ch=2, perfect=None, profile=None, info
                     and rate not in caps['rates']):
                 info['guessed'] = True
                 notes.append('没探测到设备的采样率表，先按源 %d Hz 直送、不重采样'
-                             '（起不来会自动回退）' % rate)
+                             '（无法使用时自动回退）' % rate)
             else:
                 picked = pick_rate(caps, rate)
                 if picked != rate:
@@ -1988,6 +2199,13 @@ def choose_format(src_rate=0, src_bits=0, ch=2, perfect=None, profile=None, info
         # 只有 auto（跟随源）或锁的值等于源时才不重采样。
         if src_bits and int(src_bits) in caps['bits']:
             notes.append('源位深 %d bit 设备支持' % int(src_bits))
+        # 优先级是 用户指定 > DAC 能力 > perfect：
+        # perfect 只把【处理链路】顶到 32bit，最终送进 DAC 的那档必须是设备真有的。
+        # 所以 16bit 源 + 只吃 16bit 的设备 = 16 → 32（处理）→ 16（输出）。
+        _max_dev = max(caps['bits'] or [16])
+        if src_bits and _max_dev < 32 and not get_bits_lock():
+            notes.append('极致完美：处理链路仍按 32 bit，输出时降到设备最高 %d bit'
+                         '（%d → 32 → %d）' % (_max_dev, int(src_bits), _max_dev))
         for bits in (32, 24, 16):
             if bits in caps['bits'] and fits(rate, bits, ch, profile):
                 if src_bits and int(src_bits) > 32 and bits == 32:
@@ -1995,7 +2213,8 @@ def choose_format(src_rate=0, src_bits=0, ch=2, perfect=None, profile=None, info
                 elif src_bits and bits > int(src_bits) and not get_bits_lock():
                     # 以前这里只写"按源位深输出"，但 perfect 其实会顶到更高档，
                     # 信息页就跟着对不上（源 16bit，实际 alt 3 / 32bit）
-                    notes.append('极致完美：位深顶到 %d bit（源 %d bit，补零升位，不产生新信息）'
+                    notes.append('极致完美：从解码开始 32 bit 浮点处理，'
+                                 '最后一步才转成声卡的 %d bit（源 %d bit，不产生新信息）'
                                  % (bits, int(src_bits)))
                 return rate, _apply_bits_lock(rate, bits, ch, profile, caps, notes), notes
         # 连 16bit 都塞不进：降采样率
@@ -2013,7 +2232,7 @@ def choose_format(src_rate=0, src_bits=0, ch=2, perfect=None, profile=None, info
         # 当前位深跑不了这个速率，降位深再试
         for b in sorted([x for x in caps['bits'] if x < bits], reverse=True):
             if fits(rate, b, ch, profile):
-                notes.append('%d bit 装不下 %d Hz，位深降到 %d bit' % (bits, rate, b))
+                notes.append('%d bit 不支持 %d Hz，位深降到 %d bit' % (bits, rate, b))
                 bits = b
                 break
     return rate, _apply_bits_lock(rate, bits, ch, profile, caps, notes), notes
@@ -2026,7 +2245,7 @@ def request_permission(device=None, timeout=90, progress=None):
         return False, why
     dev = pick_device(device)
     if not dev:
-        return False, '没有检测到 USB 音频设备（设备插好了吗？）'
+        return False, '没有检测到 USB 音频设备（检查一下连接有没有问题）'
     if progress:
         progress('请在弹出的「允许 termux 访问 …」窗口点【确定】')
     cmd, env = _probe_cmd(dev, 'json')
@@ -2038,7 +2257,7 @@ def request_permission(device=None, timeout=90, progress=None):
             r = subprocess.run(cmd, capture_output=True, text=True,
                                timeout=timeout, env=env)
         except subprocess.TimeoutExpired:
-            return False, '等待授权超时（可能没点确定）'
+            return False, '等待授权超时（可能没点授权）'
         text = ((r.stdout or '') + (r.stderr or '')).strip()
         bad = (r.returncode != 0 or 'No such device' in text
                or 'Device or resource busy' in text)
@@ -2066,8 +2285,159 @@ def request_permission(device=None, timeout=90, progress=None):
     return True, line
 
 
-def probe(device=None, timeout=60):
-    """只读探测当前设备拓扑（会缓存），返回 (ok, 人看的说明)。"""
+CAPS_PROBE = os.path.join(_ROOT, 'tools', 'dacdesc.py')
+
+
+def _caps_stuck_pids():
+    """还卡在 --detach 里的 dacdesc 子进程（D 状态，杀不掉）。
+
+    它们在等内核把 snd-usb-audio 摘下来（设备上还有 ALSA 流开着）；
+    这种时候再起一次探测只会再堆一个，所以先看一眼有没有。
+    """
+    out = []
+    try:
+        for pid in os.listdir('/proc'):
+            if not pid.isdigit():
+                continue
+            try:
+                with open('/proc/%s/cmdline' % pid, 'rb') as f:
+                    cmd = f.read().decode('utf-8', 'replace')
+            except Exception:
+                continue
+            if 'dacdesc.py' in cmd and '--detach' in cmd:
+                out.append(int(pid))
+    except Exception:
+        pass
+    return out
+
+
+_CAPS_LAST_FAIL = {'t': 0.0, 'msg': ''}
+
+
+def probe_caps(dev=None, timeout=25, detach=True, force=False):
+    """探测「真实能力」（采样率表 / 位深），合并进 usb_devices.json + dac_profiles.json。
+
+    为什么不在 probe() 里直接做完：C 的 usbprobe 只读拓扑，采样率得发类请求
+    （UAC2 时钟源 GET_RANGE / UAC1 端点 GET_MIN/MAX/RES），而且要先 claim 音频接口
+    —— Android 上还得先把 snd-usb-audio 请走（DISCONNECT_CLAIM），
+    这些都在 tools/dacdesc.py 里做好了，这里直接调它。
+
+    返回 (ok, 人看的说明)。
+    """
+    if not os.path.isfile(CAPS_PROBE):
+        return False, '缺 tools/dacdesc.py，跳过能力探测'
+    # 上一次还卡在内核里？别再来一个（设备上有流在放，解绑会一直等）
+    stuck = _caps_stuck_pids()
+    if stuck:
+        return False, ('上一次能力探测还卡在内核里（pid %s，等 snd-usb-audio 解绑）；'
+                       '请把有声音输出的进程全部停止，它自己会退出，'
+                       '然后再 usb probe' % ','.join(str(x) for x in stuck))
+    if not force and time.time() - float(_CAPS_LAST_FAIL.get('t') or 0) < 120:
+        return False, '刚失败过，%d 秒内不再自动重试（要立刻再试：audio-usb probe）' % 120
+    try:
+        from utils import paths as _paths
+        tmp = os.path.join(_paths.tmpdir(), 'dacdesc_caps.json')
+    except Exception:
+        tmp = os.path.join(_ROOT, 'dacdesc_caps.json')
+    cmd = [sys.executable or 'python3', CAPS_PROBE, '-o', tmp]
+    if detach:
+        cmd.append('--detach')
+    # 必须能被超时打断：解绑 snd-usb-audio 时如果设备正被占用（系统在放歌 / 我们自己刚在放），
+    # 那个 ioctl 会一直等 —— 以前 usb probe 就这样"卡住不返回、还挡住切歌 120 秒"。
+    # 超时先 SIGTERM（dacdesc 装了信号处理，会把驱动绑回去），等不到再 SIGKILL。
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+    except Exception as exc:
+        return False, '能力探测无法使用：%r' % (exc,)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+
+        class _R(object):
+            stdout = out
+            stderr = err
+        r = _R()
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        # 只发 SIGTERM，绝不 SIGKILL：
+        # 解绑驱动那一刻子进程处于 D 状态（不可中断），信号要等 ioctl 返回才送达；
+        # SIGKILL 会让它一返回就死掉、来不及把驱动绑回去 —— 系统音频会哑到拔插为止。
+        # SIGTERM 则不同：dacdesc 装了处理器，恢复运行时先 _restore() 再退出。
+        try:
+            proc.communicate(timeout=4)
+        except Exception:
+            pass          # 仍在 D 状态：让它在后台自己收尾（绑回驱动后退出）
+        _CAPS_LAST_FAIL['t'] = time.time()
+        return False, ('能力探测超时（%d 秒）：设备上还有音频流开着（我们自己的播放 '
+                       '或者其他播放进进程），解绑驱动会一直等。先把播放全停掉再 usb probe；'
+                       '本次按已有信息继续' % int(timeout))
+    rep = None
+    try:
+        with open(tmp, 'r', encoding='utf-8') as f:
+            rep = json.load(f)
+    except Exception:
+        pass
+    if not isinstance(rep, dict):
+        tail = ((r.stderr or '') + (r.stdout or '')).strip().splitlines()[-2:]
+        return False, '能力探测没产出结果：%s' % (' / '.join(tail) or '未知原因')
+
+    sup = rep.get('supported') or {}
+    rates = [int(x) for x in (sup.get('sample_rates') or []) if int(x) > 0]
+    bits = [int(x) for x in (sup.get('bit_depths') or []) if int(x) > 0]
+    src = sup.get('rate_source') or 'dacdesc'
+    key = sup.get('device') or ''
+    if not (rates and key):
+        return False, '能力探测没给出采样率（设备可能不支持读回，或接口被占用）'
+
+    # 1) usb_devices.json：按 vid:pid 补 rates / bit_depths（格式只加字段，不改结构）
+    try:
+        d = load_profiles()
+        prof = (d.get('profiles') or {}).get(key)
+        if isinstance(prof, dict):
+            prof['rates'] = rates
+            prof['bit_depths'] = bits
+            prof['rate_source'] = src
+            prof['rates_source'] = src
+            save_profiles(d)
+    except Exception:
+        pass
+    # 2) dac_profiles.json：caps 里同步一份，usb_known_rates 也纠正成实测值
+    try:
+        from utils import dacprofiles
+        caps = dict(dacprofiles.get_caps(key) or {})
+        caps['rates'] = rates
+        caps['bit_depths'] = bits
+        caps['rate_source'] = src
+        dacprofiles.save_caps(key, caps)
+        dacprofiles.patch_settings(key, {'usb_known_rates': rates})
+    except Exception:
+        pass
+    return True, ('采样率 %s Hz / 位深 %s（来源：%s）'
+                  % (' '.join(str(x) for x in rates),
+                     '/'.join(str(x) for x in bits) or '-', src))
+
+
+def probe(device=None, timeout=60, caps=True, caps_timeout=25):
+    """只读探测当前设备拓扑（会缓存），返回 (ok, 人看的说明)。
+
+    caps=True 时顺带探一次「真实能力」（采样率表/位深）；正在播放时会卡住，
+    所以 usb probe 命令在播放中会传 caps=False。
+    """
+    # 桌面（Windows / Linux）：没有 USB 描述符可读，也压根没有 termux-usb。
+    # 以前一律往下走 have_tools() → "当前环境没有 termux-usb" → 探测失败，
+    # 看着像独占坏了，其实那套只在 Android 直连模式下有意义。
+    try:
+        from utils import exclusive
+        if exclusive.detect_backend() != 'termux':
+            return exclusive.probe_report()
+    except Exception:
+        pass
     ok, why = have_tools()
     if not ok:
         return False, why
@@ -2095,10 +2465,89 @@ def probe(device=None, timeout=60):
             '支持' if prof.get('has_volume') else '不支持'),
     ]
     for a in (prof.get('alts') or []):
-        lines.append('alt %-2d     : %2d bit / 单包上限 %d 字节（约 %d Hz 上限）' % (
-            a.get('alt', 0), a.get('bits', 0), a.get('mps', 0),
-            int(a.get('mps', 0)) * 1000 // max(1, 2 * max(1, a.get('bytes', 2)))))
+        _ce = max_rate_for(int(a.get('bytes') or 2), 2, prof)
+        lines.append('alt %-2d     : %2d bit / 单包上限 %d 字节（约 %d Hz 上限%s）' % (
+            a.get('alt', 0), a.get('bits', 0), a.get('mps', 0), _ce,
+            '，微帧档' if _pkts_per_sec(prof) > 1000 else ''))
+    # 拓扑之外还要「真实能力」：采样率表 / 位深（要发类请求，借 tools/dacdesc.py 做）
+    if caps:
+        try:
+            ok_caps, caps_text = probe_caps(dev=dev, timeout=caps_timeout)
+        except Exception as exc:
+            ok_caps, caps_text = False, '能力探测出错：%r' % (exc,)
+        lines.append('能力      : %s' % caps_text)
+    else:
+        lines.append('能力      : 正在播放，跳过能力探测（停下后再 usb probe）')
     return True, '\n'.join(lines)
+
+
+# ==================== USB 独占的跨会话互斥锁 ====================
+# USB 音频接口是"全局独占"的资源：两个 Termux 会话同时抢会触发接口抢占 / URB 取消，
+# 听感就是无声或卡顿（usbfs + DAC 单播放流的物理限制）。这里用一个锁文件把它们分开：
+#   · 谁在独占就写一个 <tmp>/audioplayer_usb.lock（pid + 时间 + 设备名）
+#   · 后来的人一看持有者还活着就直接放弃这一步（退回系统输出），并说清是谁占着
+#   · 持有者进程没了（被杀/崩溃）锁自动作废，不会把设备锁死
+_USB_LOCK = {'held': False}
+
+
+def _usb_lock_path():
+    try:
+        from utils import paths
+        return paths.tmpdir('audioplayer_usb.lock')
+    except Exception:
+        import tempfile
+        return os.path.join(tempfile.gettempdir(), 'audioplayer_usb.lock')
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+def usb_lock_holder():
+    """别的会话正占着独占吗？是就返回 {'pid','when','device'}，否则 None。"""
+    try:
+        with open(_usb_lock_path(), 'r', encoding='utf-8') as f:
+            d = json.load(f)
+        pid = int(d.get('pid') or 0)
+    except Exception:
+        return None
+    if not pid or pid == os.getpid() or not _pid_alive(pid):
+        return None
+    return {'pid': pid, 'when': float(d.get('when') or 0),
+            'device': d.get('device') or ''}
+
+
+def acquire_usb_lock(device=''):
+    """拿独占锁。返回 (ok, holder)。拿不到就把 holder 交回去说明是谁占着。"""
+    h = usb_lock_holder()
+    if h:
+        return False, h
+    try:
+        with open(_usb_lock_path(), 'w', encoding='utf-8') as f:
+            json.dump({'pid': os.getpid(), 'when': time.time(),
+                       'device': device or ''}, f)
+    except Exception:
+        pass                     # 写不出锁文件（权限/临时目录没了）就不挡播放
+    _USB_LOCK['held'] = True
+    return True, None
+
+
+def release_usb_lock():
+    if not _USB_LOCK.get('held'):
+        return
+    _USB_LOCK['held'] = False
+    try:
+        p = _usb_lock_path()
+        with open(p, 'r', encoding='utf-8') as f:
+            d = json.load(f)
+        if int(d.get('pid') or 0) == os.getpid():
+            os.remove(p)
+    except Exception:
+        pass
 
 
 class UsbSink(object):
@@ -2215,14 +2664,38 @@ class UsbSink(object):
         _prof = self.profile or {}
         if not _prof.get('uac2', True) and hz > 1000:
             hz = 1000
+        # 48k 及以下用 1ms 一包就装得下：包数从 8000/s 降到 1000/s，
+        # usbsink 的 ioctl 次数跟着少 8 倍（实测它常占 10~13% CPU，
+        # 用户反馈"改了之后切应用、重负载操作发卡"）。
+        # 条件是这一档位深真的塞得进 mps：rate*ch*字节 <= mps*1000
+        # 注意：这个"省 CPU 尾巴"默认关！
+        # 1ms 一大包 = 只占 1 个微帧、空 7 个 → 8 倍突发；48k 时 48 帧 x 8B = 384B 正好顶满
+        # mps，这台 CX31993 直接不认（改进项目.txt 第 360 / 481 行的来历）。
+        # 微帧把 8 个槽填满才是抗干扰的做法：丢一个包只损 125us（听不出），
+        # 1ms 大包一丢就是整整 1ms（明显咔哒）。要省 CPU 得用户显式开：usb lowcpu on
+        try:
+            if (hz > 1000 and int(self.rate) <= 48000
+                    and _settings().get('usb_lowcpu')):
+                _mps = mps_for(_prof, int(self.bits))
+                if _mps and int(self.rate) * int(self.ch) * (int(self.bits) // 8) <= _mps * 1000:
+                    hz = 1000
+        except Exception:
+            pass
         if hz > 1000:
             # 粒度越细，每包越小：8 包 ≈ 8*1000/hz 毫秒
+            # frames = 一个 URB 装几个包：微帧档默认 16（=2ms/URB）→ URB 提交次数
+            # 从 1000/s 降到 500/s（sys CPU 减半），每个包仍是 125us（8 个微帧槽照样填满）
             frames = 8
+            try:
+                _f = int(_settings().get('usb_frames') or 0)
+                frames = max(2, min(64, _f)) if _f else 16
+            except Exception:
+                frames = 16
             nurbs = max(8, min(24, int(hz // 500)))
             # 提前量 = 队列里手里常备多少毫秒的音频。它就是"抗抖动余量"：
             # 30ms 扛不住"别的 App 突然来抢声卡"这种几百毫秒级的抖动，抬到 60ms。
             lead = max(30.0, min(90.0, self.buffer_ms * 1.5))
-            # 极限档：手工覆盖 URB 数和提前量（set-usb micro 0 那两档会写这两个值）
+            # 极限档：手工覆盖 URB 数和提前量（audio-usb micro 0 那两档会写这两个值）
             try:
                 _u = int(_settings().get('usb_urb_count') or 0)
                 if _u > 0:
@@ -2236,6 +2709,17 @@ class UsbSink(object):
             frames = 8
             nurbs = 10
             lead = max(60.0, min(90.0, self.buffer_ms * 1.5))
+            # 1ms 档也认手工覆盖（usb_urb_count / usb_lead_ms）：
+            # 48k 自动回落 1ms 之后，用户调过的 URB/提前量不该突然失效
+            try:
+                _u = int(_settings().get('usb_urb_count') or 0)
+                if _u > 0:
+                    nurbs = max(4, min(64, _u))
+                _l = float(_settings().get('usb_lead_ms') or 0)
+                if _l > 0:
+                    lead = max(4.0, min(120.0, _l))
+            except Exception:
+                pass
         # ---- 队列深度必须 >= 提前量 ----
         # 在途能装多少 = 每 URB 的毫秒数 × URB 数。以前 8000Hz 档只给 16 个 URB
         # （16ms），提前量却按 30ms 算 —— 节拍器永远追不上，日志里就是
@@ -2293,6 +2777,24 @@ class UsbSink(object):
         ok, why = have_tools()
         if not ok:
             raise RuntimeError(why)
+        # 跨会话互斥：USB 接口同一时间只能有一个会话独占
+        _ok, _holder = acquire_usb_lock(getattr(self, 'device', '') or '')
+        if not _ok:
+            _when = ''
+            try:
+                _when = time.strftime('%H:%M:%S', time.localtime(_holder['when']))
+            except Exception:
+                pass
+            raise RuntimeError(
+                'USB 音频接口正被另一个 Termux 会话独占（pid %s，%s 起，设备 %s）。'
+                ' 那边先 usb off（或关掉那个会话）再 usb on；同一个 DAC 只能有一个播放流。'
+                % (_holder['pid'], _when or '-', _holder['device'] or '-'))
+        # 独占要起：把系统媒体流静到 0（别的 App 外放就不会跟着我们的硬件音量跑）
+        try:
+            from utils import volkeys as _vk
+            _vk.mute_system_stream()
+        except Exception:
+            pass
         if not self.device:
             raise RuntimeError('没有检测到 USB 设备')
         _install_exit_handlers()
@@ -2388,8 +2890,17 @@ class UsbSink(object):
         return self.end_state() == 'ok'
 
     def stop(self):
+        try:
+            release_usb_lock()
+        except Exception:
+            pass
         if self.proc is None:
             return
+        try:
+            from utils import volkeys as _vk
+            _vk.restore_system_stream()
+        except Exception:
+            pass
         try:
             if self.proc.poll() is None:
                 self.proc.send_signal(signal.SIGTERM)
@@ -2458,7 +2969,7 @@ def find_ffmpeg():
 
 
 def decoder_cmd(file_path, rate, bits, ch=2, offset=0.0, ffmpeg=None, gain=None,
-                src_rate=0, cutoff=None):
+                src_rate=0, cutoff=None, perfect=None):
     """ffmpeg 解码成裸 PCM 吐到 stdout。
 
     只有"目标采样率和源不一致"时才会重采样：
@@ -2469,13 +2980,21 @@ def decoder_cmd(file_path, rate, bits, ch=2, offset=0.0, ffmpeg=None, gain=None,
     """
     ff = ffmpeg or find_ffmpeg()
     if not ff:
-        raise RuntimeError('缺少 ffmpeg（pkg install ffmpeg）')
+        raise RuntimeError('缺少 ffmpeg（apt install ffmpeg）')
     codec = {16: 'pcm_s16le', 24: 'pcm_s24le', 32: 'pcm_s32le'}[bits]
     cmd = [ff, '-hide_banner', '-loglevel', 'error', '-nostdin']
     if offset and offset > 0:
         cmd += ['-ss', '%.3f' % float(offset)]
     cmd += ['-i', file_path, '-vn', '-map', '0:a:0']
+    if perfect is None:
+        perfect = perfect_enabled()
     filters = []
+    if perfect:
+        # 极致完美：解码一出来就转 32bit 浮点，后面的重采样/低通/音量全在浮点里做，
+        # 直到最后一步才转成声卡要的整型（s16/s24/s32）。
+        # 以前是解码直接出 pcm_s24le，等于"在整型里处理、到声卡才补零升位"，
+        # 既有量化损失也不是浮点精度（用户 2026-12-15 指出）。
+        filters.append('aformat=sample_fmts=flt')
     src_rate = int(src_rate or 0)
     need_rs = bool(src_rate and int(rate) and src_rate != int(rate))
     if need_rs:
@@ -2486,6 +3005,9 @@ def decoder_cmd(file_path, rate, bits, ch=2, offset=0.0, ffmpeg=None, gain=None,
             filters.append('lowpass=f=%.0f' % (nyq * cut / 100.0))
     if gain is not None and gain < 0.9999:
         filters.append('volume=%.6f' % max(0.0, float(gain)))
+    if perfect:
+        # 最后一步：浮点 → 设备整型（这里才发生位深收窄，之前全在 32bit 浮点里）
+        filters.append('aformat=sample_fmts=s%d' % int(bits))
     if filters:
         cmd += ['-af', ','.join(filters)]
     cmd += ['-acodec', codec, '-f', 's%dle' % bits,
@@ -2521,8 +3043,8 @@ class UsbPlayback(object):
             self.volume_mode = 'sw'
             if not _VOLNOTE['said']:
                 _VOLNOTE['said'] = True
-                print('  [音量] 这枚设备的拓扑里没有音量单元 → 自动改用软件音量；')
-                print('         想要硬件音量：插好设备后跑一次 set-usb probe 探测拓扑')
+                print('  [ 音量 ] 这枚设备的拓扑里没有音量单元 → 自动改用软件音量；')
+                print('         想要硬件音量：插好设备后跑一次 audio-usb probe 探测拓扑')
         self.sink = UsbSink(device=device, rate=self.rate, bits=self.bits,
                             ch=self.ch, buf_sec=buf_sec, log=log,
                             volume_pct=self.volume_pct, profile=self.profile,
@@ -2622,7 +3144,7 @@ class UsbPlayback(object):
             time.sleep(0.05)
             try:
                 tail = self._sink_log_tail()
-                bad = ('[占用]', '[错误]', '[安全]', '接管不到接口', 'claim 接口')
+                bad = ('[ 占用 ]', '[ 错误 ]', '[ 安全 ]', '接管不到接口', 'claim 接口')
                 self._end_state = 'dead' if any(m in tail for m in bad) else 'ok'
             except Exception:
                 self._end_state = 'ok'
@@ -2798,11 +3320,12 @@ def set_force(on):
 def sink_exit_hint(code):
     """把 usbsink 的退出码翻成人话。"""
     return {
-        3: '没拿到设备 fd（授权没成功，先 usb test）',
+        3: '未拿到设备 fd（授权没成功，先 usb test）',
         4: '和设备的格式协商失败（拓扑或采样率不对）',
         5: 'URB 提交失败（设备被占用或已拔出）',
         6: '设备不接受这个采样率（会回退系统输出）',
-        7: '接口正被内核驱动占用：默认不抢占，要用 usb on force',
+        7: ('接口被内核驱动（snd-usb-audio）占用：这是 safe 模式，不会抢占。'
+            '输入 audio-usb on 开独占（顺带把 force 打开；第一次可能没成功，再敲一次）'),
     }.get(code, '未知错误（退出码 %s）' % code)
 
 # ==================== 独占失败降级（别让 USB 问题污染熔断计数） ====================
@@ -2819,7 +3342,7 @@ def note_usb_failure(why=''):
               % _USB_FAIL['streak'])
         if why:
             print('  [USB] 最后一次原因：%s' % why)
-        print('  [USB] 修好后重开播放器即可（或用 set-usb panic 看恢复步骤）')
+        print('  [USB] 修好后重开播放器即可（或用 audio-usb panic 看恢复步骤）')
 
 
 def note_usb_success():
@@ -2846,16 +3369,26 @@ def disable_usb_session(reason=''):
 def usb_failure_reason():
     return _USB_FAIL['why']
 
-VERSION = '1.4.0'
+VERSION = '1.5.0_cli'
 
 
 def version_line():
     """启动时打一行，避免"改了代码但进程还是旧的"这种误会。"""
     try:
         cfg = load_config()
-        return ('usbdac %s  独占=%s  force=%s  采样率锁=%s'
+        line = ('usbdac %s  独占=%s  force=%s  采样率锁=%s'
                 % (VERSION, '开' if cfg.get('enabled') else '关',
                    '是' if get_force() else '否',
                    ('%d Hz' % get_rate_lock()) if get_rate_lock() else '跟随源文件'))
+        try:
+            from utils import exclusive
+            if exclusive.detect_backend() != 'termux':
+                # 桌面上 force / 采样率锁说给谁听都没意义，换成后端名
+                line = ('usbdac %s  独占=%s  后端=%s'
+                        % (VERSION, '开' if cfg.get('enabled') else '关',
+                           exclusive.backend_note()))
+        except Exception:
+            pass
+        return line
     except Exception:
         return 'usbdac %s' % VERSION

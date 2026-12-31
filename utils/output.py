@@ -73,13 +73,14 @@ def aaudio_available():
     if not mpv:
         return False, '缺少 mpv'
     try:
+        # 不用 text=True：中文 Windows 会用 cp936 解码 mpv 的 UTF-8 输出
         out = subprocess.run([mpv, '--ao=help'], capture_output=True,
-                             text=True, timeout=10).stdout
+                             timeout=10).stdout.decode('utf-8', 'replace')
     except Exception as exc:
         return False, '探测 mpv 输出失败：%r' % exc
     if 'aaudio' in out:
         return True, 'ok'
-    return False, '这个 mpv 没有 aaudio 输出'
+    return False, '该 mpv 没有 aaudio 输出'
 
 
 def get_audio_buffer():

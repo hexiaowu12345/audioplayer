@@ -91,7 +91,7 @@ def event(kind, msg):
         _ok, _note = True, ''
     if not _ok:
         return ''
-    line = '%s [%s] %s' % (_now(), kind, redact(msg))
+    line = '%s [ %s ] %s' % (_now(), kind, redact(msg))
     if _note:
         line += ' ' + _note
     with _LOCK:
@@ -155,7 +155,7 @@ def error(exc=None, where=''):
     except Exception:
         write, note = True, ''
     if not write:
-        return '（同类异常重复，已熔断省略）'
+        return '（同类异常多次重复，已开启熔断省）'
     # 两个维度的限额：写次数 + 异常种类数。新种类永远优先放行。
     keys = _STATE.setdefault('error_keys', set())
     writes = int(_STATE.get('error_writes') or 0)
@@ -166,11 +166,11 @@ def error(exc=None, where=''):
             with _LOCK:
                 try:
                     with open(ERROR_FILE, 'a', encoding='utf-8', errors='ignore') as f:
-                        f.write('\n[日志] 本次运行已写 %d 条异常、%d 种，'
+                        f.write('\n[ 日志 ] 本次运行已写 %d 条异常、%d 种，'
                                 '后续只记新种类\n' % (writes, len(keys)))
                 except Exception:
                     pass
-        return '（写入限额已到，只记新种类的异常）'
+        return '（同一异常已达记录限制，开始计数）'
     if len(keys) < MAX_ERROR_KEYS or not is_new:
         keys.add(sig)
     _STATE['error_writes'] = writes + 1
@@ -328,12 +328,12 @@ def install_hooks():
             _w = _STATE.get('last_error_write') or ''
             if not quiet:
                 if _w.startswith('ok'):
-                    sys.stderr.write('\n[日志] 已记录这次异常：%s\n' % ERROR_FILE)
+                    sys.stderr.write('\n[ 日志 ] 已记录这次异常：%s\n' % ERROR_FILE)
                 else:
-                    sys.stderr.write('\n[日志] 这次异常没能写进文件（%s）\n'
+                    sys.stderr.write('\n[ 日志 ] 这次异常没能写进文件（%s）\n'
                                      % (_w or '未知原因'))
-                    sys.stderr.write('[日志] 目标路径：%s\n' % ERROR_FILE)
-                sys.stderr.write('[日志] 输入 log start 可重开采集，report 生成诊断包\n')
+                    sys.stderr.write('[ 日志 ] 目标路径：%s\n' % ERROR_FILE)
+                sys.stderr.write('[ 日志 ] 输入 log start 可重开采集，report 生成诊断包\n')
         except Exception:
             pass
         if issubclass(exc_type, KeyboardInterrupt):

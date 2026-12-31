@@ -2,7 +2,7 @@
 
     Android / Termux : termux-usb + usbfs 等时流（tools/usbsink.c）
                        —— 绕过 AudioFlinger，直接对 USB 声卡发包
-    桌面 Linux/macOS : ALSA hw: 直通（mpv --ao=alsa --audio-device=alsa/hw:N,0）
+    桌面 Linux : ALSA hw: 直通（mpv --ao=alsa --audio-device=alsa/hw:N,0）
                        —— 绕过 PulseAudio/PipeWire 混音，直接抢硬件
     Windows          : WASAPI 独占（mpv --ao=wasapi --audio-exclusive=yes）
                        —— 绕过 Windows 混音器（Audio Engine）
@@ -53,10 +53,52 @@ def backend_note(backend=None):
 
 
 def mpv_path():
-    for name in ('mpv',):
-        p = shutil.which(name)
-        if p:
-            return p
+    r"""找 mpv：先 PATH，再按 ffplay/ffprobe 所在的那几个目录找。
+
+    为什么不能只 shutil.which('mpv')：Windows 上大家通常把 ffmpeg/mpv 一起解到一个
+    固定目录（core/config.py 里 ffplay / ffprobe 的默认路径就是
+    C:\终端\python\tools\AudioTools\），那个目录不在 PATH 里 ——
+    which('ffplay') 因为 config 里写死了路径所以找得到，which('mpv') 却找不到，
+    于是出现"播放器有（显示用的是 ffplay.exe）、独占却说缺 mpv"这种自相矛盾的提示。
+    """
+    win = sys.platform.startswith('win') or os.name == 'nt'
+    names = ('mpv.exe', 'mpv.com', 'mpv') if win else ('mpv',)
+    for name in names:
+        q = shutil.which(name)
+        if q:
+            return q
+    dirs = []
+    try:
+        from core import config as _cfg
+        for base in (getattr(_cfg, '_DEFAULT_FFPLAY', None),
+                     getattr(_cfg, 'FFPLAY_PATH', None),
+                     getattr(_cfg, 'FFPROBE_PATH', None)):
+            if base:
+                dirs.append(os.path.dirname(base))
+    except Exception:
+        pass
+    try:
+        from utils import paths as _paths
+        dirs.append(_paths.root('tools'))
+        dirs.append(_paths.root('bin'))
+    except Exception:
+        pass
+    try:
+        dirs.append(os.path.dirname(sys.executable or ''))
+    except Exception:
+        pass
+    seen = set()
+    for d in dirs:
+        if not d or d in seen:
+            continue
+        seen.add(d)
+        for name in names:
+            for cand in (os.path.join(d, name), os.path.join(d, 'mpv', name)):
+                try:
+                    if os.path.isfile(cand):
+                        return cand
+                except Exception:
+                    continue
     return None
 
 
@@ -68,7 +110,9 @@ def available():
         return usbdac.usb_supported()
     if b in (_ALSA, _WASAPI):
         if not mpv_path():
-            return False, '缺少 mpv（独占输出需要 mpv，不是 ffplay）'
+            return False, ('缺少 mpv（独占输出需要 mpv，不是 ffplay）：PATH 里没有，'
+                           'ffplay/ffprobe 所在目录里也没有。把 mpv.exe 放进 PATH，'
+                           '或者跟 ffmpeg/ffplay 放同一个目录即可')
         return True, 'ok'
     if sys.platform == 'darwin':
         return False, 'macOS 需要 CoreAudio 独占，暂未实现'
@@ -114,6 +158,53 @@ def save_config(enabled, device=None, mixer=None):
 # ==================== 设备枚举（mpv 后端） ====================
 _DEV_RE = re.compile(r"^\s*'([^']+)'\s*\(([^)]*)\)\s*$")
 
+def _run_text(cmd, timeout=15, env=None):
+    r"""跑外部命令，返回它的输出文本（一律按 UTF-8 解码，解不出就替换掉）。
+
+    为什么不用 text=True：那会用本地代码页解码（中文 Windows 是 cp936），
+    而 mpv / ffprobe 吐的是 UTF-8 —— 设备名里带中文就直接 UnicodeDecodeError，
+    被上层 except 吞掉 → list_mpv_devices 永远"枚举不到设备"，
+    表现出来就是 usb on 说找不到 DAC、probe 说探测失败，而 sys-compat 却一片 OK。
+    """
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env)
+    except Exception:
+        return ''
+    raw = (r.stdout or b'') + (r.stderr or b'')
+    if isinstance(raw, str):        # 万一以后有人又加回 text=True
+        return raw
+    return raw.decode('utf-8', 'replace')
+
+
+def _wasapi_devices_via_pycaw():
+    """mpv 一个 wasapi 设备都列不出来时的兜底：直接用 pycaw 枚举 Windows 播放端点。
+
+    pycaw 给的端点 id 形如 {0.0.0.00000000}.{guid}，而 mpv 的 wasapi 设备 id
+    正好是 "wasapi/" + 它 —— 拼起来就能直接喂给 mpv --audio-device。
+    只在 mpv 空手而归时才用（正常情况还是听 mpv 自己列的，最准）。
+    """
+    if not sys.platform.startswith('win'):
+        return []
+    try:
+        from pycaw.pycaw import AudioUtilities
+    except Exception:
+        return []
+    out = []
+    try:
+        items = AudioUtilities.GetAllDevices()
+    except Exception:
+        return []
+    for it in items:
+        eid = str(getattr(it, 'id', '') or '')
+        name = str(getattr(it, 'FriendlyName', '') or '')
+        if not eid or not name:
+            continue
+        low = name.lower()
+        if any(w in low for w in ('microphone', '麦克风', 'input', 'line in', '立体声混音')):
+            continue
+        out.append(('wasapi/' + eid, name))
+    return out
+
 
 def list_mpv_devices(backend=None):
     """解析 mpv --audio-device=help，返回 [(id, 说明)]。"""
@@ -121,10 +212,8 @@ def list_mpv_devices(backend=None):
     mpv = mpv_path()
     if not mpv or b not in (_ALSA, _WASAPI):
         return []
-    try:
-        out = subprocess.run([mpv, '--audio-device=help'], capture_output=True,
-                             text=True, timeout=15).stdout
-    except Exception:
+    out = _run_text([mpv, '--audio-device=help'], 15)
+    if not out:
         return []
     devs = []
     for line in out.splitlines():
@@ -138,22 +227,60 @@ def list_mpv_devices(backend=None):
         else:
             if did.startswith('wasapi/') or did == 'wasapi':
                 devs.append((did, desc))
+    if not devs and b == _WASAPI:
+        devs = _wasapi_devices_via_pycaw()
     return devs
 
 
-_USB_HINTS = ('usb', 'dac', 'xmos', 'cx31993', 'speaker', 'headphone',
-              '耳机', '扬声器', '数字输出', 'spdif')
+# 猜"哪一个是外接 DAC"用的关键词，分两档：
+#   强特征（名字里就写着 USB / DAC）：先认这些
+#   弱特征（扬声器 / 耳机 / SPDIF）：Windows 上板载也用这套名字，
+#     所以只在没有强特征命中时才用，免得把 USB DAC 让给内置喇叭
+_USB_STRONG = ('usb', 'dac', 'xmos', 'cx31993', 'uac', '声卡')
+_USB_HINTS = _USB_STRONG + ('speaker', 'headphone', '耳机', '扬声器',
+                            '数字输出', 'spdif')
 
 
 def guess_device(devs):
     """在设备列表里猜哪一个是外接 DAC，猜不到就返回第一个。"""
     if not devs:
         return None
-    for did, desc in devs:
-        text = (did + ' ' + desc).lower()
-        if any(h in text for h in _USB_HINTS):
-            return did
+    for hints in (_USB_STRONG, _USB_HINTS):
+        for did, desc in devs:
+            text = (did + ' ' + desc).lower()
+            if any(h in text for h in hints):
+                return did
     return devs[0][0]
+
+def probe_report():
+    """桌面后端的"探测"：mpv / 后端 / 设备列表 / 硬件音量。返回 (ok, 文本)。
+
+    对应 Termux 那边的 usbdac.probe()（那套是读 USB 描述符拓扑，桌面上没意义）。
+    """
+    b = detect_backend()
+    mpv = mpv_path()
+    ok, why = available()
+    lines = []
+    lines.append('后端      : %s' % backend_note(b))
+    lines.append('mpv       : %s' % (mpv or '没找到（独占需要 mpv，不是 ffplay）'))
+    if mpv:
+        ver = [x for x in _run_text([mpv, '--version'], 10).splitlines() if x.strip()]
+        lines.append('mpv 版本  : %s' % (ver[0] if ver else '未知'))
+    lines.append('独占可用  : %s' % ('是' if ok else '否 —— %s' % why))
+    devs = list_mpv_devices(b)
+    if devs:
+        lines.append('可用设备  : %d 个' % len(devs))
+        for i, (did, desc) in enumerate(devs, 1):
+            lines.append('   %d) %s  (%s)' % (i, did, desc))
+    else:
+        lines.append('可用设备  : 没枚举到（%s 没有列出直通设备）'
+                     % ('wasapi' if b == _WASAPI else 'alsa/hw:'))
+    cur = (get_config() or {}).get('device') or ''
+    lines.append('当前选中  : %s' % (cur or '（未指定，播放时用默认设备）'))
+    okh, whyh = hw_volume_supported()
+    lines.append('硬件音量  : %s' % (whyh if okh else '不可用 —— %s' % whyh))
+    lines.append('提示      : 设备要自己挑就 usblist 看编号，usbuse <编号> 定下来')
+    return ok, '\n'.join(lines)
 
 
 # ==================== mpv 参数（非 Termux 后端） ====================
@@ -264,8 +391,7 @@ def _alsa_card_of(device):
 def alsa_volume_controls(card):
     """列出某张声卡上可调的播放音量控件名。"""
     try:
-        out = subprocess.run(['amixer', '-c', str(card), 'scontrols'],
-                             capture_output=True, text=True, timeout=10).stdout
+        out = _run_text(['amixer', '-c', str(card), 'scontrols'], 10)
     except Exception:
         return []
     names = []
@@ -312,7 +438,8 @@ def set_hw_volume(pct, cfg=None):
     pct = max(0, min(100, int(pct)))
     try:
         r = subprocess.run(['amixer', '-c', card, 'sset', ctl, '%d%%' % pct],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, timeout=10)
+        r.stderr = (r.stderr or b'').decode('utf-8', 'replace')
         return (r.returncode == 0), ('%s -> %d%%' % (ctl, pct) if r.returncode == 0
                                      else (r.stderr or '').strip()[:80])
     except Exception as exc:

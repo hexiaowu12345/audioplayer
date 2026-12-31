@@ -39,7 +39,8 @@ NOTIFY_ID = '1001'
 
 POLL_INTERVAL = 0.6      # 秒：轮询系统音量的间隔（一次读取本身约 0.4s）
 FIFO_TICK = 0.15         # 秒：检查通知按钮文件的间隔
-TICK_INTERVAL = 2.0      # 秒：播放中刷新"进度时间"的间隔
+TICK_INTERVAL = 2.0      # 秒：tick 线程的节拍（进度刷新按 PROGRESS_SEC 走）
+PROGRESS_SEC = 5.0       # 秒：播放中通知里的"进度时间"多久刷一次（可 volkeys progress N 改）
 NOTIFY_MIN_GAP = 0.5     # 秒：同一 id 的通知最短刷新间隔（太密会被系统吞）
 PIN_CHECK = 60.0         # 秒：常驻模式下多久检查一次"通知还在不在"，不在就补发
 VOL_MERGE_SEC = 0.25     # 秒：连点音量键的合并窗口（攒够再一次性应用）
@@ -139,7 +140,7 @@ def open_notification_access(log=print, delay=0.0):
     """打开系统设置里的「通知使用权」页面。返回 True = 至少有一条命令启动成功。
 
     只有 Android/Termux 才有这个页面（am / termux-am 是那边的东西），
-    Windows / 桌面 Linux / macOS 直接返回 False，避免无谓的报错。
+    Windows / 桌面 Linux 直接返回 False，避免无谓的报错。
     """
     if delay and delay > 0:
         time.sleep(delay)
@@ -157,24 +158,60 @@ def open_notification_access(log=print, delay=0.0):
             out = 'launch failed: %r' % (exc,)
         if 'Starting:' in out and 'Error' not in out:
             try:
-                log('  [音量] 已请求打开「通知使用权」页面（%s）' % ' '.join(cmd[:3]))
+                log('  [ termux:API ] 已请求打开「通知使用权」页面（%s）' % ' '.join(cmd[:3]))
             except Exception:
                 pass
             return True
     return False
 
 
-def sweep_stale_clients():
-    """清掉卡死的 termux-api 客户端（Termux:API 应用挂住时的残留）。"""
+def _api_client_pids():
+    """列出所有 libexec/termux-api 客户端：[(pid, cmdline), ...]"""
+    out = []
     try:
         import shutil as _sh
-        if not _sh.which('pkill'):       # Windows 没有 pkill
-            return False
-        subprocess.run(['pkill', '-9', '-f', 'libexec/termux-ap[i]'],
-                       capture_output=True, timeout=5)
-        return True
+        if not _sh.which('pgrep'):
+            return out
+        r = subprocess.run(['pgrep', '-f', 'libexec/termux-api'],
+                           capture_output=True, text=True, timeout=5)
+        for ln in (r.stdout or '').split():
+            if not ln.isdigit():
+                continue
+            pid = int(ln)
+            try:
+                with open('/proc/%d/cmdline' % pid, 'rb') as f:
+                    cmd = f.read().replace(b'\0', b' ').decode('utf-8', 'ignore')
+            except Exception:
+                cmd = ''
+            out.append((pid, cmd))
     except Exception:
-        return False
+        pass
+    return out
+
+
+def sweep_stale_clients(keep_usb=True):
+    """清掉卡死的 termux-api 客户端（Termux:API 应用挂住时的残留）。
+
+    【keep_usb=True 时绝不碰正在跑的 Usb 会话】—— 以前这里是
+    `pkill -9 -f libexec/termux-ap[i]` 一把梭，连独占播放那条握着设备
+    fd 的 `termux-api Usb ...` 客户端也一起杀了：独占当场断开，
+    下一首直接退回系统输出（用户报的"放完一两首就没声/退回系统"里，
+    这一条是硬伤之一）。现在按 pid 过滤，只清非 Usb 的客户端。
+    """
+    killed = 0
+    for pid, cmd in _api_client_pids():
+        if keep_usb and (' Usb ' in cmd or cmd.strip().endswith(' Usb')):
+            continue
+        try:
+            os.kill(pid, 9)
+            killed += 1
+        except Exception:
+            pass
+    if killed:
+        return True
+    # 没有可清的客户端，或者根本没有 pgrep（Windows）→ 什么都不做。
+    # 这里【不】再退回盲目 pkill：宁可留着残留，也不能误杀 Usb 会话。
+    return False
 
 
 def _termux_volume(args=None, timeout=6.0):
@@ -275,8 +312,18 @@ class VolBridge(object):
             return None
         for item in data:
             if item.get('stream') == 'music':
-                vol = int(item.get('volume') or 0)
-                mx = int(item.get('max_volume') or 15)
+                # 字段缺失或 max_volume<=0 都不算有效读数：
+                # 以前 `int(vol or 0)` 会把"没有 volume 字段"当成 0，
+                # 换算出来就是 0%，于是凭空打一条「[音量] 0%（来自音量键）」
+                _v, _m = item.get('volume'), item.get('max_volume')
+                try:
+                    vol, mx = int(_v), int(_m)
+                except (TypeError, ValueError):
+                    self.state['lasterr'] = 'music 条目缺 volume/max_volume'
+                    return None
+                if mx <= 0:
+                    self.state['lasterr'] = 'music 的 max_volume=%s（无效）' % mx
+                    return None
                 self.state['reads'] += 1
                 self.state['sys'] = vol
                 self.state['max'] = mx
@@ -287,6 +334,8 @@ class VolBridge(object):
 
     def write_system(self, pct):
         """把播放器音量写回系统（让系统音量条数值对得上）。"""
+        if is_muted():
+            return False            # 独占静音期间不写回，免得把系统媒体流又顶起来
         try:
             mx = int(self.state.get('max') or 15)
             target = int(round(max(0, min(100, pct)) * mx / 100.0))
@@ -303,7 +352,7 @@ class VolBridge(object):
         try:
             ok = self.apply_fn(pct)
         except Exception as exc:
-            self.log('  [音量] 应用 %d%% 时出错：%r' % (pct, exc))
+            self.log('  [ 音量 ] 应用 %d%% 时出错：%r' % (pct, exc))
             return False
         prev = self.state.get('applied')
         self.state['applied'] = pct
@@ -316,7 +365,7 @@ class VolBridge(object):
         silent = bool(quiet) or ((now - float(self.state.get('last_vol_log') or 0)) < 1.0)
         if ok and changed and not quiet and not silent:
             self.state['last_vol_log'] = now
-            self.log('  [音量] %d%%（来自%s）' % (pct, source or '音量键'))
+            self.log('  [ 音量 ] %d%%（来自%s）' % (pct, source or '音量键'))
         elif ok and not changed:
             self.state['vol_same'] = int(self.state.get('vol_same') or 0) + 1
         # 只要音量变了就刷通知内容（防抖在 update_notification 里）。
@@ -333,6 +382,9 @@ class VolBridge(object):
             if not self.poll_enabled:
                 self._stop.wait(1.0)
                 continue
+            if is_muted():
+                self._stop.wait(POLL_INTERVAL)
+                continue
             got = self.read_system()
             if got is None:
                 self.state['fails'] += 1
@@ -340,7 +392,7 @@ class VolBridge(object):
                     sweep_stale_clients()      # Termux:API 挂住时会留一堆僵尸客户端
                     if not self.state['warned']:
                         self.state['warned'] = True
-                        self.log('  [音量] termux-volume 连续读取失败，先放慢到 5 秒一次'
+                        self.log('  [ 音量 ] termux-volume 连续读取失败，先放慢到 5 秒一次'
                                  '（Termux:API 卡住？点开一次它就好）')
                     self._stop.wait(5.0)
                 else:
@@ -372,7 +424,7 @@ class VolBridge(object):
                 #   通知里的「音量 ±2%」、vol 命令、volkeys boost 来调。
                 if not self.state.get('excl_notice'):
                     self.state['excl_notice'] = True
-                    self.log('  [音量] 独占模式：音量与系统音量条解耦')
+                    self.log('  [ 音量 ] 独占模式：音量与系统音量条解耦')
                     self.log('         （系统音量条对独占输出不生效，请用通知按钮或 vol 命令）')
             else:
                 # ===== 非独占：跟系统 15 格走 =====
@@ -385,11 +437,31 @@ class VolBridge(object):
                 elif abs(pct - self.state['applied']) >= 2:
                     # 容差 2%：系统一格 6.67% 换成我们的刻度会差 1%，
                     # 不容差就会 7%→8%→7% 无限来回
+                    # 换曲/切换音频路由的那一瞬间，系统音量会瞬时读到 0
+                    # （Android 按设备各存一份音量索引，新设备那份默认就是 0）：
+                    # 那一下会把我们的音量打成 0% 还写进设置，所以复测一次再决定。
+                    if pct == 0 and int(self.state.get('applied') or 0) >= 2:
+                        vol, mx, pct = self._reread_if_zero(vol, mx, pct)
                     self.state['sys_applied'] = vol
-                    self.apply_pct(pct, '音量键', quiet=not _playing)
+                    self.apply_pct(pct, '音量键(系统%d/%d)' % (vol, mx),
+                                   quiet=not _playing)
                 else:
                     self.state['sys_applied'] = vol
             self._stop.wait(POLL_INTERVAL)
+
+    def _reread_if_zero(self, vol, mx, pct):
+        """读数为 0% 时复测一次（换曲/路由切换的瞬时 0 不该把音量打没）。"""
+        self._stop.wait(0.25)
+        again = self.read_system()
+        if not again:
+            return vol, mx, pct
+        v2, m2 = again
+        self.state['sys'] = v2
+        self.state['max'] = m2
+        p2 = int(round(v2 * 100.0 / m2)) if m2 else 0
+        self.state['zero_glitch'] = int(self.state.get('zero_glitch') or 0) + 1
+        return v2, m2, p2
+
 
     def flush_volume(self, force=False):
         """把攒下来的音量增减一次性应用（并且只写一次系统音量）。"""
@@ -474,7 +546,7 @@ class VolBridge(object):
             except Exception:
                 ok = False
             if not ok:
-                self.log('  [通知] 按钮 %s 没能送达播放器' % cmd)
+                self.log('  [ termux:API ] 按钮 %s 没能送达播放器' % cmd)
             # 循环/随机这类是开关，状态变了要让用户看到（播放器那边马上会变）
             self.update_notification(force=True)
             return
@@ -505,7 +577,7 @@ class VolBridge(object):
             except Exception:
                 ok = False
             if not ok:
-                self.log('  [通知] 按钮 %s 没能送达播放器' % cmd)
+                self.log('  [ termux:API ] 按钮 %s 没能送达播放器' % cmd)
             return
         try:
             cur = int(self.state['applied']) if self.state['applied'] is not None \
@@ -666,7 +738,7 @@ class VolBridge(object):
             self.state['list_retry_at'] = 0.0
             if not self.state.get('list_recover_said'):
                 self.state['list_recover_said'] = True
-                self.log('  [音量] 通知列表恢复正常，精确自检重新启用')
+                self.log('  [ termux:API ] 通知列表恢复正常，精确自检重新启用')
         for n in data:
             if str(n.get('id')) == NOTIFY_ID:
                 return True
@@ -681,7 +753,7 @@ class VolBridge(object):
         self.state['list_unreliable'] = True
         self.state['list_why'] = why
         self.state['list_retry_at'] = time.time() + LIST_RETRY_SEC
-        self.log('  [音量] 读不到通知列表（%s）—— 多半是没给 Termux:API「通知使用权」' % why)
+        self.log('  [ termux:API ] 读不到通知列表（%s）—— 多半是没给 Termux:API「通知使用权」' % why)
         _hint = plugin_log_hint()
         if _hint:
             self.log('         ' + _hint)
@@ -712,7 +784,7 @@ class VolBridge(object):
             self.log('         （已引导过：想再打开设置页就输入 volkeys nls）')
 
     def _guide_nls(self):
-        self.log('  [音量] 修法：给 Termux:API 打开「通知使用权」')
+        self.log('  [ termux:API ] 修法：给 Termux:API 打开「通知使用权」')
         self.log('         （和"允许通知"是两个不同权限；调试时建议开，否则错误通知会和真报错混在一起）')
         self.log('         3 秒后自动打开设置页：通知使用权 / 特殊应用权限 → Termux:API → 允许')
         ok = open_notification_access(self.log, delay=3.0)
@@ -731,8 +803,9 @@ class VolBridge(object):
             return False
 
     def _tick_loop(self):
-        """播放中每 2 秒刷一次进度；常驻模式下暂停时也定期体检、被清了就补发。"""
+        """播放中刷进度；常驻模式下暂停时也定期体检、被清了就补发。"""
         last_pin = 0.0
+        last_post = 0.0
         while not self._stop.is_set():
             self._stop.wait(TICK_INTERVAL)
             if self._stop.is_set() or not self.notify_enabled:
@@ -742,8 +815,27 @@ class VolBridge(object):
             except Exception:
                 np = {}
             playing = bool(np.get('playing'))
-            if playing:
+            # 播放状态一变（播放↔暂停）立刻刷一次：按钮文案（暂停/播放）要跟着换，
+            # 不然要等下一次"播放中"的刷新，暂停时光看着像坏了。
+            _prev_playing = self.state.get('playing')
+            if _prev_playing is not None and bool(_prev_playing) != playing:
                 self.update_notification(force=True)
+                last_post = time.time()
+                continue
+            if playing:
+                # 播放中按「进度刷新间隔」刷（volkeys progress，默认 5 秒；以前固定 2 秒）。
+                # 刷太勤不划算：每刷一次就是一次 termux-notification 调用（~0.3 秒），
+                # 而且不少 ROM（vivo/OriginOS 实测）会把高频静默重发的常驻通知折叠/清掉。
+                try:
+                    gap = float(get_prefs().get('progress') or 0)
+                except Exception:
+                    gap = PROGRESS_SEC
+                if gap <= 0:
+                    continue
+                now = time.time()
+                if (now - last_post) >= gap:
+                    last_post = now
+                    self.update_notification(force=True)
                 continue
             # 暂停中：不再刷进度（省调用），但开了常驻就定期看一眼
             if self.pin and (time.time() - last_pin) >= PIN_CHECK:
@@ -759,27 +851,85 @@ class VolBridge(object):
                     # 别每 60 秒刷一次错误
                     if (time.time() - float(self.state.get('last_repin') or 0)) >= 30:
                         self.state['last_repin'] = time.time()
-                        self.log('  [音量] 通知被系统清理了，补发一次（常驻模式）')
+                        self.log('  [ termux:API ] 通知被系统清理了，补发一次')
                         self.update_notification(force=True)
 
     # ---------------- 生命周期 ----------------
+    def _guard(self, func, name):
+        """线程外壳：内部循环意外抛异常时【不让线程死掉】，记一笔后 1 秒重启。
+
+        以前三个循环都写在 while 里、异常靠各自的 try 兜，只要有一处漏了
+        （比如取歌名/拼通知时抛），整个线程就静悄悄地没了 —— 表现就是
+        "通知不刷新了、常驻自检也不跑了"，看着像 API 死了。
+        """
+        def run():
+            while not self._stop.is_set():
+                try:
+                    func()
+                    return                      # 正常返回 = 已经 stop
+                except Exception as exc:
+                    self.state['thread_deaths'] = \
+                        int(self.state.get('thread_deaths') or 0) + 1
+                    self.state['last_death'] = '%s: %r' % (name, exc)
+                    try:
+                        self.log('  [ 音量 ] %s 线程异常退出（%r），1 秒后自动重启'
+                                 % (name, exc))
+                    except Exception:
+                        pass
+                    self._stop.wait(1.0)
+        return run
+
+    def threads_alive(self):
+        """哪几个线程还活着（没起来的算死）。"""
+        alive = {}
+        for t in (self._threads or []):
+            try:
+                alive[t.name] = bool(t.is_alive())
+            except Exception:
+                alive[t.name] = False
+        return alive
+
+    def ensure_threads(self):
+        """有线程死了就补起来（死亡拉起）。返回被重启的线程名列表。"""
+        if self._stop.is_set():
+            return []
+        want = [('vol-poll', self._poll_loop),
+                ('vol-btn', self._fifo_loop),
+                ('vol-tick', self._tick_loop)]
+        have = {t.name: t for t in (self._threads or [])}
+        restarted = []
+        for name, fn in want:
+            t = have.get(name)
+            if t is not None and t.is_alive():
+                continue
+            nt = threading.Thread(target=self._guard(fn, name), name=name,
+                                  daemon=True)
+            nt.start()
+            have[name] = nt
+            restarted.append(name)
+        self._threads = [have[n] for n, _f in want if n in have]
+        return restarted
+
     def start(self):
         if self._threads:
             return self
-        t1 = threading.Thread(target=self._poll_loop, name='vol-poll', daemon=True)
-        t2 = threading.Thread(target=self._fifo_loop, name='vol-btn', daemon=True)
-        t3 = threading.Thread(target=self._tick_loop, name='vol-tick', daemon=True)
+        t1 = threading.Thread(target=self._guard(self._poll_loop, 'vol-poll'),
+                              name='vol-poll', daemon=True)
+        t2 = threading.Thread(target=self._guard(self._fifo_loop, 'vol-btn'),
+                              name='vol-btn', daemon=True)
+        t3 = threading.Thread(target=self._guard(self._tick_loop, 'vol-tick'),
+                              name='vol-tick', daemon=True)
         self._threads = [t1, t2, t3]
         for t in self._threads:
             t.start()
         if self.notify_enabled:
             self.update_notification(force=True)
             if self.verify_notification() is False:   # None = 读不到列表，不报警
-                self.log('  [音量] 通知没挂上：termux-notification 返回成功，但通知列表里找不到。')
-                self.log('         多半是系统把 Termux:API 的通知权限关了。')
-                self.log('         开法：设置 → 通知管理/应用通知 → Termux:API → 允许通知')
-                self.log('         （vivo 还要关掉它的\"智能通知/电池优化\"）')
-                self.log('         通知只是"精调+锁屏也能按"，音量键那条（A）不受影响。')
+                self.log('  [ termux:API ] 通知挂起失败：termux-notification 返回成功，但通知列表里找不到。')
+                self.log('         可能是系统把 Termux:API 的通知权限关了。')
+                self.log('          请打开设置 → 通知管理/应用通知 → Termux:API → 允许通知')
+                self.log('         （某些设备还需要关掉它的\"接受智能通知管理/电池优化\"）')
+                self.log('')
         return self
 
     def stop(self):
@@ -803,7 +953,7 @@ class VolBridge(object):
         if s.get('stale_dropped'):
             bits.append('过期丢弃 %d 次' % s['stale_dropped'])
         if s.get('vol_clipped'):
-            bits.append('狂点截断 %d 次' % s['vol_clipped'])
+            bits.append('连按截断 %d 次' % s['vol_clipped'])
         if s.get('vol_same'):
             bits.append('同值跳过 %d 次' % s['vol_same'])
         bits.append('采样 %d 次 / 应用 %d 次 / 按钮 %d 次'
@@ -829,7 +979,25 @@ def get_prefs():
             # 通知里要不要"音量 ±2%"那一页
             'notify_vol': bool(st.get('volkeys_notify_vol', True)),
             # 允不允许用"通知使用权"相关的接口（termux-notification-list）
-            'notify_access': bool(st.get('volkeys_notify_access', True))}
+            'notify_access': bool(st.get('volkeys_notify_access', True)),
+            # ---- Termux:API 保活 / 死亡拉起（见 utils/apikeep.py）----
+            'keep': bool(st.get('volkeys_keep', True)),
+            'keepsec': _num(st.get('volkeys_keepsec', 30), 30, 10, 600),
+            'progress': _num(st.get('volkeys_progress', PROGRESS_SEC),
+                             PROGRESS_SEC, 0, 60),
+            'rescue': bool(st.get('volkeys_rescue', True))}
+
+
+def _num(v, default, lo, hi):
+    try:
+        v = float(v)
+    except Exception:
+        return default
+    if v < lo:
+        v = lo
+    if v > hi:
+        v = hi
+    return v
 
 
 def set_pref(name, value):
@@ -845,6 +1013,63 @@ def set_pref(name, value):
             save_settings({'volkeys_notify_vol': bool(value)})
         elif name == 'notify_access':
             save_settings({'volkeys_notify_access': bool(value)})
+        elif name == 'keep':
+            save_settings({'volkeys_keep': bool(value)})
+        elif name == 'rescue':
+            save_settings({'volkeys_rescue': bool(value)})
+        elif name == 'keepsec':
+            save_settings({'volkeys_keepsec': _num(value, 30, 10, 600)})
+        elif name == 'progress':
+            save_settings({'volkeys_progress': _num(value, PROGRESS_SEC, 0, 60)})
+        return True
+    except Exception:
+        return False
+
+# ==================== 独占时静音系统媒体流 ====================
+# 独占播放时系统媒体流如果还有值，别的 App 放音会外放、而且会跟着我们的硬件音量走。
+# 这里把 STREAM_MUSIC 打到 0 并记住原值，独占结束再还原。
+_MUTE = {'on': False, 'saved': None}
+
+
+def is_muted():
+    return bool(_MUTE.get('on'))
+
+
+def mute_system_stream():
+    """独占开始：把系统媒体流静到 0（记住原值，restore 时还原）。"""
+    if _MUTE['on']:
+        return True
+    try:
+        rc, out, _ms = _termux_volume()
+        vol = mx = None
+        try:
+            for item in json.loads(out or '[]'):
+                if item.get('stream') == 'music':
+                    vol, mx = int(item.get('volume')), int(item.get('max_volume'))
+                    break
+        except Exception:
+            pass
+        if vol is not None and vol > 0:
+            _MUTE['saved'] = (vol, mx)
+            _termux_volume(['music', '0'])
+        _MUTE['on'] = True
+        return True
+    except Exception:
+        _MUTE['on'] = True
+        return False
+
+
+def restore_system_stream():
+    """独占结束：把系统媒体流还原成被静音前的值。"""
+    if not _MUTE['on']:
+        return True
+    _MUTE['on'] = False
+    saved = _MUTE.get('saved')
+    _MUTE['saved'] = None
+    if not saved:
+        return True
+    try:
+        _termux_volume(['music', str(int(saved[0]))])
         return True
     except Exception:
         return False

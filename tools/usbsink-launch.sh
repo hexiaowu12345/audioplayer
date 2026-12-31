@@ -1,9 +1,13 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# termux-usb -e 只能带一个命令、不能带参数，这里把环境变量转成 usbsink 的参数
+# usbsink-launch —— usbsink 的启动壳（源码）
 #
-# 底层看门狗：如果播放器进程（USBSINK_WATCH）消失 —— 包括用户直接把 Termux
-# 从后台划掉、或 Termux 被系统杀掉、Python 来不及跑任何清理 —— 这个 shell 循环
-# 会立刻把 usbsink 干掉，让它走 release_iface() 把接口还给内核驱动。
+# 为什么要它：termux-usb -e 只能带一个命令、不能带参数，所以参数走环境变量
+# （USBSINK_RATE / USBSINK_BITS / USBSINK_DENOM / USBSINK_TOPO ...），由这里转成命令行。
+# 它同时是看门狗：USBSINK_WATCH 指向的播放器进程一没，就把 usbsink 干掉，
+# 让它走 release_iface() 把 USB 接口还给内核驱动。
+#
+# 编译时 tools/build.sh 会把本文件原样复制成 bin/<ABI>/usbsink-launch
+# （以前这段是内嵌在 build.sh 的 heredoc：产物里有、源码里看不见，改不了也找不到）
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN="$SELF_DIR/usbsink"
 [ -d "$SELF_DIR/lib" ] && LD_LIBRARY_PATH="$SELF_DIR/lib:$LD_LIBRARY_PATH"

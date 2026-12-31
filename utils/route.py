@@ -8,7 +8,7 @@
         audiotrack  AAudio/AudioTrack 直通（Android 专有：低处理参数）
         usb         USB 独占输出（Android + termux-usb 专有）
   · 平台兼容：只有 Android/Termux 才有 audiotrack 和 usb；
-    Windows / 桌面 Linux / macOS 实际只有 system 一种（mpv 自己选 WASAPI/ALSA/CoreAudio）。
+    Windows / 桌面 Linux  实际只有 system 一种（mpv 自己选 WASAPI/ALSA/CoreAudio）。
   · 旧键照样同步（output_mode / ex_enabled），老代码和旧配置都能继续用。
 
 解析规则（resolve_route）
@@ -48,10 +48,16 @@ def is_android():
 
 
 def platform_routes():
-    """本平台"实际存在"的输出通道。"""
+    """本平台"实际存在"的输出通道。
+
+    只有 AAudio/AudioTrack 是 Android 专有的，锁住它一个就够了；
+    “USB 独占”这条通道在桌面上也有对应物（WASAPI 独占 / ALSA hw 直通，
+    见 utils/exclusive.py 的 backend_note），所以 Windows / Linux 一样放出来，
+    不该按“Android 专有”整条锁死。
+    """
     if is_android():
         return [ROUTE_SYSTEM, ROUTE_AUDIOTRACK, ROUTE_USB]
-    return [ROUTE_SYSTEM]
+    return [ROUTE_SYSTEM, ROUTE_USB]
 
 
 def _settings():
@@ -99,6 +105,11 @@ def sync_legacy(route):
         if route == ROUTE_USB:
             patch['ex_enabled'] = True
             patch['usb_exclusive'] = True
+            try:
+                from utils import exclusive
+                patch['ex_backend'] = exclusive.detect_backend()
+            except Exception:
+                pass
         elif route in (ROUTE_SYSTEM, ROUTE_AUDIOTRACK):
             patch['ex_enabled'] = False
             patch['usb_exclusive'] = False
@@ -114,9 +125,10 @@ def set_route(route, ctx=None):
         return False, '只支持 system / audiotrack / usb'
     avail = platform_routes()
     if route not in avail:
-        if not is_android():
-            return False, ('本平台只有「系统默认输出」一种：'
-                           'AAudio/AudioTrack 和 USB 独占都是 Android 专有的')
+        if route == ROUTE_AUDIOTRACK and not is_android():
+            return False, ('AAudio/AudioTrack 是 Android 专有的，本平台用不了；'
+                           '这里能选的是 系统默认 / 独占输出（%s）'
+                           % ('audio usb' if ROUTE_USB in avail else 'audio system'))
         return False, '这个通道在当前环境不可用'
 
     was = get_route()
@@ -125,6 +137,10 @@ def set_route(route, ctx=None):
         old_info = _teardown_usb(ctx)
     sync_legacy(route)
     if route == ROUTE_USB:
+        if not is_android():
+            return True, ('已把输出通道设为独占输出（桌面上由 mpv 直通：'
+                          'WASAPI 独占 / ALSA hw）；下次播放生效，'
+                          '设备用 usblist / usbuse 选，关掉 audio system')
         return True, ('已把输出通道设为 USB 独占；本次运行还要 usb on 授权一次才会真的走独占'
                       '（没授权时会退回系统输出）')
     msg = '已切换输出通道为：%s（下一首生效）' % LABELS[route]
@@ -171,6 +187,16 @@ def resolve_route():
     avail = platform_routes()
     if route not in avail:
         return ROUTE_SYSTEM, '本平台不支持 %s，自动用系统输出' % LABELS.get(route, route)
+    if route == ROUTE_USB and not is_android():
+        # 桌面没有 usb on 那套 usbfs 授权流程，独占是 mpv 直接抢硬件：
+        # 看 utils/exclusive 的配置在不在就行（含 mpv 在不在）。
+        try:
+            from utils import exclusive
+            if not exclusive.get_config():
+                return ROUTE_SYSTEM, '独占没开（audio usb / audio-usb on）'
+        except Exception:
+            return ROUTE_SYSTEM, '独占状态判断失败，用系统输出'
+        return route, ''
     if route == ROUTE_USB:
         try:
             from utils import usbdac

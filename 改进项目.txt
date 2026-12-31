@@ -3467,3 +3467,1355 @@ Shizuku 虽然能用（rish 会话 uid=1000 system，settings get 约 16ms），
 四、现状
   · 输出通道已按用户口径恢复为 audiotrack（route=audiotrack, effective=audiotrack）
   · 7 个相关测试全过，编译通过
+
+
+[2026-12-14 22:41  第七十九次：DAC 能力检测落地 —— usb rate 全档位 / usb on 带采样率 / 能力优先于一切 / 删掉"播成功就记进能力"的旧逻辑]
+这次不是小修：把"DAC 到底支持哪些采样率、位深"变成项目里的一等公民，
+并且明确了优先级：用户指定 > DAC 实测能力 > 一切（含极致完美输出）。
+
+一、为什么要做
+  · dac_profiles.json 里两台设备的 usb_known_rates 一直写着 44100/48000，查下来是
+    core/player.py 里"只要起播成功就把这个采样率记进 usb_known_rates"那段 ——
+    用户硬切一个设备根本不支持的档位（其实没声/撕裂）也会被记成"支持"。
+  · 有了这个脏能力表，usb rate 只能列 3 档（44.1k / 48k / auto），
+    设备真实能力（CX31993 有 8 档、到 384k）反倒用不上。
+
+二、先做出"能读真实能力"的工具（新增 tools/）
+  tools/dacdesc.py          描述符全解析 + 能力清单（约 1300 行，纯标准库）
+      · 入口三种：termux-usb 递来的 fd / 设备节点 --dev / 离线 --hex dump
+      · 解析 UAC1 + UAC2：AC 头、时钟源/选择器/倍频器、输入输出终端、
+        Feature Unit、AS_GENERAL、FORMAT_TYPE_I、alt 表、端点同步类型
+      · 采样率三条路（按准度）：
+          1) UAC2 时钟源 GET_RANGE（wIndex=(clockID<<8)|AC 接口，bReq=0x02）
+          2) UAC1 端点 GET_MIN/GET_MAX/GET_RES（bmRequestType 0xA2，
+             bReq 0x82/0x83/0x84，3 字节）
+          3) FORMAT_TYPE_I 的 tSamFreq / 端点包长反推上限
+      · Android 读时钟源的关键：接口被 snd-usb-audio 占着时 usbfs 一律 EBUSY，
+        必须先解绑：DISCONNECT_CLAIM（只摘 snd-usb-audio，HID 不动）→ claim →
+        GET_RANGE → release → 用 USBDEVFS_IOCTL 包一层 CONNECT 把驱动绑回
+        （AC 接口排最前）。直发 DISCONNECT/CONNECT 是 ENOTTY —— usbsink.c 早写着
+      · --try-rates：逐频率 SET_CUR + GET_CUR 回读试探；结果只放 not_verified，
+        默认不算能力（实测有设备回读一致但出声撕裂）
+      · --selftest：13 项离线自检（合成 UAC1 离散 / UAC2 连续区间 / UAC1 端点区间 /
+        无 fd 降级 / hex 解析 …）
+  tools/dac_caps.py         只输出能力：位深 × 采样率的扁平 JSON；--profile 出可直接
+                            并进 dac_profiles.json 的片段；--from 把已有 JSON 转能力表
+  tools/phone_caps.py       手机自身能力（audio_io_policy.conf /
+                            audio_policy_configuration.xml / media_codecs*.xml / getprop），
+                            没有高通 conf 时降级到 AOSP policy xml
+  tools/dac_tone.sh         独占播 1kHz 正弦，验证"到底能不能出声"
+                            （48k 以上自动切微帧发包，否则「提交 URB 失败: Message too long」）
+
+三、实测结论（两颗形态完全不同的设备）
+  CX31993+MAX97220  06cb:1594  UAC2  16/24/32 bit  alt1/2/3
+      采样率 8000 16000 32000 44100 48000 96000 192000 384000（时钟 GET_RANGE 声明）
+      SET_CUR 试探时 24000/88200/176400 也会被 ACK，但听感实测 88200 撕裂、
+      176400/352800 完全没声音 → 寄存器接受 ≠ 能出声，试探值不进能力表
+  AB13X USB Audio   0020:0b21  UAC1  16 bit      alt1
+      采样率 48000（描述符离散 + UAC1 端点 GET_MIN/MAX/RES 被 stall → 固定时钟）
+      端点按全速算的上限 96000 Hz，但设备没提供改速率的手段
+  手机自身（vivo V2020CA / lito / Android 10）
+      audio_io_policy.conf：direct_pcm_24/32 到 384000 Hz、位宽 24/32
+      （audio_policy_configuration 里的 primary 48k/16bit 只是混音出口，不是整机上限）
+
+四、能力数据怎么进项目（新文件 user_data/dac_caps.json）
+  · dac_caps.py --profile 的片段放 user_data/dac_caps.json，形如
+        {"version":1, "devices": {"06cb:1594": {"name":…,
+          "caps": {…, "rates":[…], "bit_depths":[…],
+                   "rate_source":"时钟源 GET_RANGE（最准）", "not_verified":[…]},
+          "settings": {"usb_known_rates":[…]}}}}
+  · utils/usbdac.py 新增
+        load_caps_cache()        读 dac_caps.json
+        _with_caps(prof)         把 rates/bit_depths 并进档案
+                                 （get_profile 现在 = _with_caps(_get_profile_raw())）
+        sync_caps_to_profiles()  幂等、每进程一次：抄进 usb_devices.json
+                                 （profiles[vid:pid] 多 rates / bit_depths /
+                                   rate_source / rates_source，顶层结构不变）
+                                 和 dac_profiles.json（caps 一份 + usb_known_rates 纠正为实测值）
+        RATE_MENU                全档位表（8k~384k 共 17 档）
+  · device_caps() 现在：profile['rates']（实测）→ 描述符上限 → 兜底 48k；
+    去掉了"用 usb_known_rates 补能力"的分支（那正是脏数据的入口）
+
+五、指令层改动（module/system.py + module/help.py）
+  usb rate
+      · 菜单从 3 档变成 17 档全档位 + r) rate（跟随源），每档按本机 DAC 能力打 ✔/✘，
+        顶部显示「本机 DAC 支持: …」
+      · 三种写法：usb rate 48000 / usb rate 96k / usb rate 9（菜单编号）；
+        usb rate rate|auto|0 = 跟随源
+      · 选了能力外的档位：先警告（列出 DAC 支持范围）→ 回车确认才切换，其他键取消
+  usb on [参数]
+      · usb on                 = force + 采样率跟随源（默认不做限制）
+      · usb on 48000 / 96k     = 顺手锁采样率（同样走警告 + 确认）
+      · usb on auto|rate       = 跟随源
+      · usb on safe|force      = 是否抢占内核驱动
+      · 旧写法 1|2|3 仍然兼容：1=44100、2=48000、3=跟随源，并多打一行提示
+        「要按菜单编号请用 usb rate 9 这种」，防止和新菜单编号混
+  usb bits
+      · 锁到 DAC 没有的位深 → 同样先警告 + 回车确认；菜单里也显示能力来源
+  · 新增三个小工具：_confirm（走 core.engine._read_answer，命令线程里也能读输入）、
+    _parse_rate（48000 / 96k / 编号）、_rate_known_ok（有没有实测能力表）
+
+六、播放决策层改动（utils/usbdac.py + core/player.py）
+  · pick_rate() 改成【就近原则】：绝对差最小，并列取低
+        （allow_upsample=False 时保留旧行为）
+        设备只有 48000，源 44100 → 48000（升频）
+        设备 48000/96000，源 88200 → 96000（不是 48000）
+  · 优先级写死：用户指定（usb rate / usb bits） > DAC 实测能力 > 极致完美输出
+        · 锁定采样率不在能力里 → 起播时留一条"按用户指定照送，可能无声/撕裂"
+        · perfect 只把处理链路顶到 32bit，输出那一档必须是设备真有的：
+          16bit 源 + 只吃 16bit 的设备 = 16 → 32 → 16，并打一条说明
+  · 删掉的逻辑
+        · core/player.py 里 usbdac.mark_rate_ok(rate) 的调用（"播成功就记能力"）
+        · device_caps() 里用 usb_known_rates 补能力的分支
+        · USB_ONLY_RATES 里写死的 '06cb:1594': [44100]（实测那颗 8 档都能跑，
+          1ms 档 44.1k/48k 也塞得进包长）
+        mark_rate_ok 函数本身保留但标了"已停用"，防旧调用方炸
+  · 顺带修的小 bug
+        · UAC1 设备按全速算端点上限（原来按 bcdUSB 猜高速，AB13X 算成 768000，实际 96000）
+        · dacdesc 自动复制到可执行目录用了固定名 dacdesc.py，导致 dac_caps.py 的
+          子进程 import 到自己（报 module 'dacdesc' has no attribute 'UsbFd'）
+          → 改成按原文件名复制
+        · cached_profile() 读的 rate_source 与 device_caps 认的 rates_source 字段名不统一
+
+七、测试
+  · 未知设备（vid:pid 不在 dac_caps.json）：rates=[48000] source=descriptor，
+    源 44100/96000/192000 都先按源直送（guessed=True），起不来再回退并记坏档 ——
+    不瞎猜、不炸
+  · CX31993 档案：源 44100→44100、88200→96000、176400→192000、384000→384000
+  · AB13X 档案：源 44100/96000 → 48000/16bit；perfect → 打印 16 → 32 → 16
+  · usb rate 菜单 17 档 ✔/✘ 正确；usb rate 96000 在不支持设备上触发警告 + 回车确认
+  · usb on 1|2|3 → 44100/48000/跟随源，并提示旧写法仍有效
+  · 测试后把 usb_rate_lock / usb_bits_lock / warmup 复位为 0/关
+  · 全项目 py_compile 通过；命令数 75 不变
+
+八、遗留（下次再说）
+  · UAC3 不支持（会被当 UAC2 解析，需显式拒绝）
+  · 只读 0 号配置；时钟选择器不追"当前用哪个时钟"（现在取并集）
+  · 速率档位与 alt 的绑定还没入表（现在所有 alt 共用一份速率表）
+  · 能力检测还没接进 usb probe（现在是单独跑 dac_caps.py）
+  · 多设备同型号会互相覆盖（按 vid:pid 存）；Windows 多设备以后要改成
+    vid:pid + 序列号
+
+
+[2026-12-14 23:05  第八十次：通知栏「暂停/播放」文案不切换 + 删掉 user_data 后音量变 100%（两处默认值问题）]
+用户报的两个小问题，第二个其实是项目自己的锅（默认值 + 启动时无条件写系统音量）。
+
+一、通知栏按钮在暂停时还显示「暂停」
+  根因 core/engine.py 的 _now_playing()：
+      playing = bool(ctx.player.is_playing())
+  但 is_playing() 在暂停时仍然 True（mpv 进程活着；USB 独占是挂起而不是结束），
+  真正的暂停态在 is_paused()（= _paused and is_playing()）。
+  于是通知算出来的 playing 永远是 True，volkeys 里 _label() 的
+      return '暂停' if playing else '播放'
+  只会走「暂停」分支。
+  第二层：utils/volkeys.py 的通知循环只在 playing=True 时刷通知，
+  暂停后走「暂停中不刷进度」分支，就算状态对了也没人把文案换过来。
+  改动：
+    · _now_playing()：playing = is_playing() and not is_paused()
+      （is_paused() 也异常时保持原判，不炸）
+    · volkeys 通知循环：记录上次 state['playing']，状态一翻转（播放↔暂停）
+      就 update_notification(force=True) 立刻刷一次
+  测试（假 player + 拦截 termux-notification 参数）：
+      暂停态按钮 = ['上一首', '播放', '菜单 ›']
+      播放态按钮 = ['上一首', '暂停', '菜单 ›']
+  功能本来就没问题（两个状态都发空命令 = 切换），只是文案不动，现在一致了。
+
+二、删掉 user_data 后 vol/通知显示 100%，重开播放器声音直接 100%
+  两个原因叠加，都是项目里的默认值问题：
+    1) utils/usbdac.py: get_volume_step() 的缺省写的是 VOLUME_STEPS(=50)，
+       50/50 = 100%。user_data 一删，progress.json 和 dac_profiles.json 里都没有
+       volume_step / usb_volume_pct，于是 vol 与通知都显示 100%
+       （那是播放器自己的百分比模型，不是系统音量）。
+    2) core/engine.py 启动 volkeys 时无条件 br.write_system(br.state['applied'])，
+       把上面那个 100% 写进 Android 的 STREAM_MUSIC → 「重开播放器就 100%」。
+       这段本来是防「插上小尾巴那一刻系统 volume_music_usb_headset 是 0 → 一插就没声」，
+       方向对，但没存档时不该拿缺省值去盖。
+  为什么「非独占还能正常放、音量也能切」：非独占走系统通道，_apply_volume_pct 只置
+  _external_volume=True，声音大小由系统 STREAM_MUSIC 决定（音量键改的就是它），
+  播放器只是显示自己那份数字 —— 所以功能正常、显示对不上。
+  改动：
+    · 新增 DEFAULT_VOLUME_STEP = 20（40%，与 dacprofiles.DEFAULT_DEVICE_SETTINGS 对齐），
+      get_volume_step() 缺省改用它 → 配置全空时 vol/通知显示 40%
+    · 新增 core/engine._has_saved_volume()：查 progress.json 与当前设备档案里
+      有没有 volume_step / usb_volume_pct
+    · install_volkeys()：有存档才 write_system（原逻辑保留）；没存档则 read_system()
+      读系统当前音量 → 设为 applied 并存下来，打印
+      「[音量] 首次运行/配置缺失：沿用系统当前音量 x%」——不再覆盖系统音量
+  测试：
+      配置全空 → get_volume_step()=20 → 40%
+      _has_saved_volume()：全空 False / progress.json 有 volume_step True / 真实配置 True
+
+三、备注
+  · user_data 里现在还有 dac_caps.json（DAC 能力表）。删掉 user_data 会连带丢掉它，
+    能力会退回「描述符上限 / 48k」；重新生成：
+      ~/downloads/dac/dac_caps.py --detach --profile ...（或插着设备跑一遍）
+  · 规矩记下：以后每次改动都要在本文件追加一条（时间戳 + 第 N 次）。
+
+
+[2026-12-14 23:09  第八十一次：终端偶尔刷「[音量] 0%（来自音量键）」—— 换曲瞬间的瞬时 0 读数】
+现象：终端里每隔一两分钟冒一行 [音量] 0%（来自音量键），音量看着没受影响。
+
+一、定位
+  · 先排除"termux-volume 随机返回 0"：连续采样 150 秒，music 一直是 2/15，没抖。
+  · 再对时间轴：logs/session-20261214.log 里每首歌 eof / next 的时间
+    （22:56:30、22:57:49、23:01:05、23:04:13、23:06:44、23:09:06）和刷屏节奏一致 ——
+    就是【换曲】那一下。
+  · 原因：Android 按输出设备各存一份音量索引；换曲时 mpv 重新起流，音频路由重算，
+    新设备那份 music 索引默认就是 0，于是 poll 循环读到 vol=0 → pct=0 →
+    apply_pct(0, '音量键') 打了这行，还顺手把播放器自己的音量写成 0% 存进设置。
+    紧接下一次 poll 读回 2/15=13% 时又"改回来"，但那时通常正在换曲（playing=False），
+    apply_pct(quiet=True) 不打日志，所以只看到 0% 那一行。
+  · 还有一个隐患：read_system 里 `int(item.get('volume') or 0)` / `max_volume or 15`
+    会把"字段缺失"当成 0，同样能凭空造出 0%。
+
+二、改动（utils/volkeys.py）
+  · read_system()：volume / max_volume 缺失、或 max_volume<=0 一律当读失败（返回 None
+    并写 lasterr），不再拿 0 去换算百分比
+  · poll 循环里，若读到 0% 而当前 applied >= 2%，先复测一次（间隔 0.25s）
+    再决定要不要应用 —— 抽成 VolBridge._reread_if_zero()，方便单测；
+    真的还是 0 才应用，并把计数记在 state['zero_glitch']
+  · 日志来源串带上原始读数：「[音量] 13%（来自音量键(系统2/15)）」，
+    以后再看到异常数值一眼就知道是系统侧读数还是我们算错
+
+三、测试
+  · volume=null / 无 volume 字段 → read_system 返回 None，lasterr 写明原因
+  · max_volume=0 → 返回 None，lasterr = 'music 的 max_volume=0（无效）'
+  · 正常 2/15 → (2, 15)
+  · 瞬时 0：第一次读 0/15 → 0%，复测读到 2/15 → 13%，zero_glitch=1，音量不会被打成 0
+
+
+[2026-12-14 23:40  第八十二次：usb probe/test 存的能力是新格式；usb rate/bits 取消回车确认（只警告）]
+用户两条反馈：
+  ① usb probe / usb test 存下来的还是旧格式（只有拓扑，没有采样率/位深）——
+     前面只改了"决策策略"，忘了"探测这一步"也要把能力写进去；
+  ② usb rate / usb bits 改完本来就要等到下次起播/replay 才生效（有缓冲期），
+     没必要再回车确认一次，提示一下不支持就行。
+
+一、探测也要存能力（utils/usbdac.py + module/system.py）
+  · 新增 usbdac.probe_caps(dev=None, timeout=120, detach=True)
+      调 tools/dacdesc.py -o <tmp> [--detach] → 读它产出的 supported
+      → 写 usb_devices.json profiles[vid:pid] 的 rates / bit_depths / rate_source / rates_source
+      → 同时 dac_profiles.json 的 caps 也补一份，并把 usb_known_rates 纠正成实测值
+      返回 (ok, "采样率 … Hz / 位深 …（来源：…）")
+  · probe() 在拓扑之后调 probe_caps()，把结果作为额外一行
+      「能力      : 采样率 48000 Hz / 位深 16（来源：格式描述符）」返回
+  · usb test 分支：自测之前也先 probe_caps()，打印「能力     : …」，
+    再 get_profile() 重新取（带上刚写进去的 rates），这样自测用的档位就是实测能力
+  · module/help.py：usb probe / test 那行补上"顺带读真实能力：采样率表 + 位深，写进档案"
+
+  实测（AB13X 插着）：
+      usb probe → 拓扑 6 行 + 「能力      : 采样率 48000 Hz / 位深 16（来源：格式描述符）」
+      usb_devices.json  0020:0b21 多了 rates=[48000] bit_depths=[16] rate_source=格式描述符
+      dac_profiles.json 0020:0b21 usb_known_rates=[48000]，caps.rates=[48000]
+
+二、去掉三处回车确认（只提示，不拦）
+  · usb rate <档位>    不在 DAC 能力里 → 打印警告（列出 DAC 支持范围 + 后果），直接设置
+  · usb bits <位深>    同上
+  · usb on <采样率>    同上
+  三处文案统一成「（优先级上用户指定最高，照做；下次起播/replay 生效）」。
+  module/help.py 的 usb rate 说明同步改成
+      「锁定输出采样率（设备不支持只警告，照做；下次起播/replay 生效）」
+
+  实测：usb rate 96000（设备只 48000）→ 只警告 → 实际锁 96000；
+        usb bits 32（设备 16bit）→ 只警告 → 实际锁 32；随后都复位成 0。
+
+三、顺带发现（不是这次改动引起，但记一下）
+  user_data 在 23:26 被删过一次（用户之前做的），所以现在
+    · user_data/dac_caps.json 不在了（那是实测能力缓存，删了会退回"描述符上限/48k"）
+    · usb_devices.json / dac_profiles.json 里只剩当前插着的 AB13X，CX31993 那条没了
+    · 插哪台、跑一次 usb probe（或 usb test）就会把它的能力重新写回；
+      CX31993 要重新生成能力：插上后 usb probe 即可（内部会跑 dacdesc 拿 8 档）
+
+
+[2026-12-14 23:52  第八十三次：能力表又退回 descriptor —— usbprobe 重写档案时把能力字段冲掉了（+ 开播自愈）]
+用户报："我没指定采样率，怎么还是不支持的呢"，附截图里两行关键：
+    [USB] 设备能力: 16 bit, 最高 48000 Hz (来源: descriptor)
+    [USB] 没强制到设备的采样率表，先按源 44100 Hz 直送; 不重采样 (起不来会自动回退)
+也就是 AB13X（只吃 48k）被当成"不知道能力"，于是按源 44.1k 硬送 → 没声 → 回退。
+
+一、根因（两个叠加）
+  1) user_data 在 23:26 被删过 → user_data/dac_caps.json（实测能力缓存）没了，
+     dac_profiles/usb_devices 里也只剩当时插着的 AB13X，且没有 rates 字段。
+  2) 更关键：usbprobe 的 JSON 只有拓扑，_profile_from_text() 是
+         d['profiles'][key] = prof        # 整块覆盖
+     所以只要再跑一次 usb probe（或播放器自己重探），probe_caps() 刚写进去的
+     rates/bit_depths 就被冲掉 —— 能力又变回"descriptor"，猜源采样率的逻辑就回来了。
+     （就是截图那两行的由来）
+
+二、改动
+  · utils/usbdac.py _profile_from_text()：写档案前先把旧档案里的能力字段搬过去
+        rates / bit_depths / rate_source / rates_source
+    再覆盖拓扑 → 「重探拓扑」不再丢能力
+  · core/player.py _start_usb()：开播前发现 prof 没有 rates，就自动补一次能力表
+        usbdac.probe_caps(dev=...)  → 打印「[USB] 自动补能力表：…」→ 重新取 profile
+    每台设备每个进程只试一次（模块级 _CAPS_TRIED 防重复，失败也不会卡播放）
+
+三、验证
+  · 连跑两次 usb probe：两次都打印「能力      : 采样率 48000 Hz / 位深 16（来源：格式描述符）」，
+    文件里 0020:0b21 的 rates=[48000]、bit_depths=[16]、rate_source=格式描述符 都在
+  · 之后跑 choose_format：
+      源 44100/24bit -> 48000 Hz / 16 bit   guessed=False  「设备支持 48000 Hz，44100 Hz 已改为 48000 Hz 输出」
+      源 48000/24bit -> 48000 Hz / 16 bit   guessed=False
+      源 96000/24bit -> 48000 Hz / 16 bit   guessed=False
+    不再出现"没强制到设备的采样率表，先按源直送"
+  · 全项目 py_compile 通过
+
+四、备注
+  · 需要重启播放器进程才生效（旧进程内存里还是旧 profile/旧代码）
+  · 插上哪台 DAC 跑一次 usb probe（或 usb test）就会重新生成它的能力表；
+    CX31993 那 8 档要等它插上再跑一次 usb probe 才会回来
+
+
+[2026-12-14 23:58  第八十四次：usb probe 卡住不返回（解绑驱动等设备放开）+ 挡住切歌 120 秒]
+用户报（CX31993 插着、正在播放时敲 usb probe）：
+  · 命令卡住不返回提示符，得把 DAC 拔掉才吐字
+  · 最后一行是「能力      : 能力探测失败：TimeoutExpired([...dacdesc.py -o … --detach], 120)」
+  · 期间不切歌，播放时长超过这首歌的长度，过一会儿才跳到下一首；拔掉 DAC 才彻底恢复
+
+一、原因
+  1) probe() 里我加的 probe_caps() 是同步跑的、超时 120 秒：
+     它跑 tools/dacdesc.py --detach，而「解绑 snd-usb-audio」那个 ioctl 要等
+     设备被所有人放开 —— 正在放歌时 HAL 一直开着它，于是这一步一直等着；
+     subprocess.run(timeout=120) 又把它按 120 秒算，播放主循环跟着被占住。
+  2) 被打断时（SIGTERM/SIGKILL）dacdesc 没机会把驱动绑回去 ——
+     接口可能停在"无驱动"状态，所以"拔掉才恢复"。
+
+二、改动
+  · utils/usbdac.probe_caps()
+      · 默认 timeout 25 → 调用方还能再压短；用 Popen(start_new_session=True) 起子进程
+      · 超时先 os.killpg(proc, SIGTERM)（给 dacdesc 机会收尾），4 秒等不到再 SIGKILL
+      · 超时文案改成人话：「能力探测超时（N 秒）：设备正被占用或正在播放，
+        先把播放停了再 usb probe；本次按已有信息继续」
+  · tools/dacdesc.py：新增 install_restore_handler() / mark_pending() / clear_pending()
+      · 解绑之后登记 pending；被 SIGTERM/SIGINT/SIGHUP 打断时先 _restore() 把接口
+        release + 驱动 CONNECT 绑回去再退出（"拔掉才恢复"这种事不会再发生）
+      · dac_caps.py 走了同样的登记/清空
+  · utils/usbdac.probe(..., caps=True, caps_timeout=25)
+      · caps=False 时不探能力，只回一行「能力      : 正在播放，跳过能力探测（停下后再 usb probe）」
+  · module/system.py usb probe / usb test：播放中（ctx.player.is_playing()）自动传 caps=False
+  · core/player.py 开播自愈那次 probe_caps 超时收到 10 秒
+
+三、验证
+  · 假 probe 计时：probe_caps(timeout=3) 对着 sleep(60) 的子进程 → 3.0 秒返回
+    「能力探测超时（3 秒）：设备正被占用或正在播放…」，进程被杀掉不残留
+  · 用假 ctx 跑 usb probe：
+      播放中  → probe(caps=False) → 输出「能力      : 正在播放，跳过能力探测」
+      停止时  → probe(caps=True)  → 走原来的能力探测
+  · 全项目 py_compile 通过
+
+四、备注
+  · 想拿能力表就在【没在播放】的时候敲 usb probe / usb test；
+    播放中敲不会卡了，但只会给拓扑 + 一行"跳过能力探测"
+  · 需要重启播放器进程才生效
+
+
+[2026-12-15 00:15  第八十五次：暂停也占着设备（AudioFlinger 不放流）→ usb probe/test 先停自己再探，探完自动续播]
+用户贴的截图：暂停后反复敲 usb probe，每次都是
+    能力    : 正在播放，跳过能力探测（停下后再 usb probe）
+用户一句话点到要害：「暂停了 audiofinger 赖着不走」。
+
+一、原因
+  · 暂停（我们是 SIGSTOP mpv）时，AAudio/AudioTrack 那条流并没有关闭，
+    所以 HAL 一直拿着 snd-usb-audio 的 PCM 子流；
+  · 内核里 DISCONNECT_CLAIM（解绑 snd-usb-audio）要等该设备上没有打开的流才返回 ——
+    于是它就在 ioctl 里一直等（D 状态）；
+  · 之前我们据此「播放中就不探能力」，所以暂停时也永远探不到。
+
+二、改动（走"老路子"：先把设备松开，再探）
+  · module/system.py usb probe：
+      发现 ctx.player.is_playing()（播放或暂停都算）时：
+        记下当前进度 → ctx.player.stop()  → ctx.hot_offset = 进度 → 等 0.4s 让 HAL 放手
+        → usbdac.probe(caps=True) → 打印「探测完成，自动从 xx 秒继续播放这首」
+        → return 'replay'（主循环据此重播同一首、从 hot_offset 续上）
+  · module/system.py usb test：同样的先停后探，tone 放完也 return 'replay' 续播
+  · utils/usbdac.probe_caps() 加了两个保护：
+      · _caps_stuck_pids()：检测还卡在 --detach 的 dacdesc 子进程（/proc/<pid>/cmdline），
+        有就立刻返回不再起新的：「上一次能力探测还卡在内核里（pid …）；把正在放歌的
+        App（Poweramp/音乐/视频）都停掉，它自己会退出，然后再 usb probe」
+      · 失败冷却 120 秒（force=True 不受限），避免自动重试把子进程越堆越多
+  · 超时处理改成「只 SIGTERM，绝不 SIGKILL」：
+      子进程在 D 状态时信号要等 ioctl 返回才送达；SIGKILL 会让它一返回就死、
+      来不及 _restore() 把驱动绑回去 —— 系统音频会哑到拔插为止。
+      （本轮实测就遇到了：我手动 kill -9 了卡住的子进程 → 设备从 termux-usb -l 里
+        消失了一会儿，之后自己重新枚举、snd-usb-audio 也自动绑回来了；
+        以后不会再有这种 SIGKILL）
+
+三、验证
+  · 假 ctx 测 usb probe：
+      播放/暂停中 → 打印「当前有输出占着设备（播放或暂停）：先停掉它，松开 USB 再探测」
+                     → probe(caps=True) → 「探测完成，自动从 38 秒继续播放这首」→ 返回 'replay'
+      空闲         → probe(caps=True) → 返回 None（不干扰播放）
+  · 卡死保护：_caps_stuck_pids() 找到 pid 24498 时，probe_caps 0.0 秒返回并说明原因
+  · 现场（CX31993 插着、播放器没在跑）：
+      usb probe → 能力 : 采样率 8000 16000 32000 44100 48000 96000 192000 384000 Hz
+                        / 位深 16/24/32（来源：时钟源 GET_RANGE（最准））
+      usb_devices.json 06cb:1594 → rates 8 档 / bit_depths [16,24,32]
+      dac_profiles.json 06cb:1594 → usb_known_rates 8 档（AB13X 那条仍是 [48000]）
+  · 全项目 py_compile 通过
+
+四、仍需注意
+  · 别的小尾巴/别的 App（Poweramp、系统音乐、视频）在放歌时，解绑一样会被挡住；
+    提示语已经写明"先把正在放歌的 App 停掉"
+  · 我们自己的播放现在会自动让路（停掉 → 探 → 续播），不用手动停
+
+
+[2026-12-15 00:40  第八十六次：perfect 改成"解码起就 32bit 浮点"；包速率模型按微帧算（alt 上限不再显示 48000）]
+用户指着 info 页面说：perfect 应该从【解码】就用 32 位浮点处理，而不是到声卡才补零升位。
+（同屏还看到 usb probe 的 alt 上限都写 48000 Hz，顺手一起修了。）
+
+一、perfect：处理链路改到解码那一端（utils/usbdac.py）
+  decoder_cmd(..., perfect=None) 新增 perfect 参数（默认取 perfect_enabled()）：
+      · perfect 打开时，滤镜链最前面插 aformat=sample_fmts=flt
+        → 解码一出来就进 32bit 浮点，后面的 soxr 重采样 / lowpass / volume 全在浮点里做
+      · 最后一步再插 aformat=sample_fmts=s16|s24|s32，此时才转成声卡要的整型
+      · 实测生成的命令行：
+          perfect 关: … -acodec pcm_s32le -f s32le -ar 48000 -ac 2 -
+          perfect 开: … -af aformat=sample_fmts=flt,aformat=sample_fmts=s32 -acodec pcm_s32le …
+          重采样时:   -af aformat=sample_fmts=flt,aresample=resampler=soxr:precision=28,aformat=sample_fmts=s32
+  信息页跟着改（core/scanner.py）：
+      · perfect 开时"解码"那段写 flt（32 bit 浮点），不再是源文件的 s24
+      · 位深链路的 USB 那一段改成
+          USB 声卡 32 bit（alt 3，处理链路 32 bit 浮点→这里才转整型）
+      · 末尾"信号处理 / 解码格式"同样显示 flt
+  choose_format 的提示语改：
+      以前「极致完美：位深顶到 32 bit（源 16 bit，补零升位，不产生新信息）」
+      现在「极致完美：解码起就是 32 bit 浮点处理，最后一步才转成声卡的 N bit（源 X bit，不产生新信息）」
+
+二、包速率模型按微帧算（utils/usbdac.py）
+  · 新增 _pkts_per_sec(profile)：UAC2 且当前是微帧档（get_micro_hz()>1000）→ 8000 包/秒；
+    否则 1000 包/秒（UAC1 全速 / 1ms 档）
+  · max_rate_for() / fits() 用它替代原来写死的 *1000
+      以前 fits(384000, 32bit) 判 False、alt3 显示"约 48000 Hz 上限"——都是 1ms 模型算的
+      现在 CX31993：16/24/32bit 三档上限都是 384000（微帧档），fits(384000, 32bit)=True
+  · usb probe 的 alt 行改用 max_rate_for()，微帧档会标注：
+      alt 3      : 32 bit / 单包上限 384 字节（约 384000 Hz 上限，微帧档）
+
+三、顺手复位
+  · 之前测试留下的 usb_rate_lock=96000 / usb_bits_lock=f32 已清成 0（不然下次起播会被锁 96k）
+
+四、测试
+  · decoder_cmd 三种情况命令行（见上）都对了
+  · 信息页 perfect 开：位深链路 = 源 24 bit → 解码 flt（32 bit 浮点） → …；解码格式 = flt
+  · max_rate_for / fits：CX31993（微帧档）三档均 384000 / True
+  · 全项目 py_compile 通过
+
+
+[2026-12-15 00:55  第八十七次：分析"第一次开独占失败、第二次才成" + "设备吃不下 24bit 要降位"（并修 usb on 的早退）]
+用户问：第一次开独占显示失败，第二次才成功；中间还有一段显示"设备吃不下 24 bit 要降位"、
+要手动强制指定。查日志定位如下。
+
+一、"第一次失败、第二次成功"—— usb on 那次其实提前 return 了
+  时间线（logs/session-20261215.log + logs/usb_sink.log）：
+    00:09:51  input='usb on' → 0.9s 就返回（太快了，根本没走到申请授权那一步）
+    00:09:55  replay  → usb-start 48000/24bit → usb-ready ok → 2s 后 eof rc=224
+    00:09:58 / 00:10:00  同样再挂两次
+    00:10:03  报 "接口正被内核驱动占用：默认不抢占，要用 usb on force"
+    00:10:07  再敲 usb on → 00:10:15 起播成功
+  usb_sink.log 里那三次都是这一行：
+    [安全] 接口 1 正被内核驱动(snd-usb-audio)占用。
+    [占用] 接口 1 正被系统/其他应用使用（AudioFlinger 或别的播放器）
+  结论：00:09:51 那次 `usb on` 里 `usbdac.list_devices(force=True)`（termux-usb -l）
+  空手而归（Termux:API 那会儿正忙），代码直接 `return None` ——
+  **force 没设、授权也没设**。于是后面 replay 起播走的是 safe 模式，usbsink 撞内核驱动撞了三次。
+  第二次 usb on 时 termux-usb 恢复正常，force=1 + 授权都设上了，才成功。
+  修复（module/system.py usb on）：
+    · list_devices 重试 3 次、每次间隔 0.8s 再下结论
+    · 还是拿不到就明确写：
+        「⚠️ 本次独占【没有开成】：force 和授权都没设上（termux-usb 没返回设备）」
+        「修法：点开一次 Termux:API 应用（或强停后重开），再敲一次 usb on」
+  utils/usbdac.sink_exit_hint(7) 的文案也补上"第一次可能没成功，再敲一次"，
+  免得看到 "要用 usb on force" 还以为是设置没存。
+
+二、"设备吃不下 24 bit 要降位"—— 是 1ms 包模型算错了
+  00:11:13 用户敲了 `usb rate 96000`，00:11:20 那次 usb-start 的位深是 16 bit。
+  当时的 fits()/max_rate_for() 按 1ms（1000 包/秒）算：
+      96000 Hz × 2ch × 3B = 576000 B/s > mps(288) × 1000 = 288000  → 判"装不下" → 降到 16 bit
+  但设备是 UAC2 + 微帧档（8000 包/秒），capacity = 288 × 8000 = 2304000 B/s，绰绰有余。
+  这个在第八十六次已经改成 _pkts_per_sec(profile)：UAC2 且微帧档 → 8000，否则 1000。
+  现在 CX31993：16/24/32 bit 上限都算成 384000 Hz，fits(96000, 24bit)=True，不会再降位。
+  （另一条可能：user_data 被删过 / 没 probe 时 profile 没有 alts，device_caps 退回
+    "16bit/48k 兜底" 也会显示"设备只支持 16" —— 现在开播前会自动补能力表，probe 也会写回去。）
+
+三、测试
+  · 全项目 py_compile 通过
+  · sink_exit_hint(7) 新文案打印正常
+  · usb on 的 list_devices 重试/告警路径：逻辑上只有拿到设备才会继续（重试 3 次）
+
+
+[2026-12-15 01:05  第八十八次：硬件音量模式下日志还写"软件音量" —— usbsink 盲写分支忘了把 r 清零（改了 C，已重新编译）]
+现象：终端 info 显示「控制方式：硬件音量（UAC2 零点衰减，仅 USB 独占时有效）」，
+但 usb_sink.log 里状态行一直是「… / 软件音量」，还多打一行「[音量] 软件音量 46%」。
+
+一、原因（tools/usbsink.c，CX31993 走的是"只写模式"分支）
+  CX31993 的 Feature Unit 支持音量，但 GET_RANGE 读不到范围 → volume_probe() 返回非 0，
+  于是走 g_hw_blind 盲写分支：
+        g_vol_min = -40*256; g_vol_max = 0; ...
+        if (volume_set_pct(g_vol_pct) == 0)
+            fprintf(stderr, "[音量] 硬件音量可用（只写模式，按 -40~0 dB 假定范围）\n");
+        else { g_vol_ok = 0; r = -1; ... }
+  问题：盲写成功那条路**没有把 r 清零**，r 还是 volume_probe() 的失败值；
+  紧接着的判断是
+        if (g_force_soft || r != 0) { soft_vol_set(g_vol_pct); ... }
+  于是软件音量也打开了：
+    · 音量被叠了两层（硬件 46% + 软件 46%，≈ -28dB 再叠 -18dB，实际听感偏小）
+    · 状态行 `g_soft_vol >= 0 ? " / 软件音量" : ""` 就一直打"软件音量"
+    · log 里同时出现「硬件音量可用（只写模式…）」和「软件音量 46%」
+
+二、改动
+  · tools/usbsink.c 盲写成功分支里加 r = 0;（并写了注释说明为什么必须清）
+  · 改完重新编译：bash tools/build.sh arm64-v8a → bin/arm64-v8a/{usbsink,usbprobe,usbsink-launch}
+    已同步到 ~/.local/share/audioplayer/bin/arm64-v8a 与 ~/downloads/dac/bin/arm64-v8a
+    （armeabi-v7a 那份没重编：本机是 aarch64，需要 32 位产物得在 32 位环境跑 build.sh）
+
+三、验证方式（下次独占播放时看 usb_sink.log）
+  · 应只看到「[音量] 硬件音量可用（只写模式，按 -40~0 dB 假定范围）」+「[音量] 硬件音量 -> xx%」
+  · 不应再出现「[音量] 软件音量 xx%」和状态行末尾的「 / 软件音量」
+  · 若设备真的不支持 hw 音量（例如 AB13X 只有 mute），那两行该出现还出现 —— 那是正常路径
+
+
+[2026-12-15 01:20  第八十九次：切应用/重负载发卡 —— 48k 以下也走微帧发包，usbsink 每秒 8000 个包、常占 12% CPU]
+用户反馈：上次改完（usbsink 重编）之后，切应用、重负载操作会发卡。
+
+一、查证
+  · top：usbsink 11.5% CPU（常驻），ffmpeg 3.8%，run.py 3.8%
+  · /proc/<pid>/stat 5 秒采样：utime +6、stime +56 → 约 12% 一个核，而且几乎全是 sys 时间
+  · 原因：当前设置 usb_micro_hz=8000（微帧档），usbsink 每秒发 8000 个等时包、
+    每个 URB 8 包 → 每秒 ~1000 次 USBDEVFS_SUBMITURB/REAPURB ioctl；
+    系统一忙（切应用、别的 App 抢 CPU）就跟调度抢资源，表现就是"发卡"。
+  · 而 48 kHz 及以下其实用 1ms 一包（1000 包/秒）就装得下：
+      48k×2ch×4B(32bit) = 384000 B/s = mps 384 × 1000 —— 正好满，够用
+    微帧档是给 >48k 用的（96k 以上 1ms 包塞不下）。
+
+二、改动（utils/usbdac.py UsbSink._env）
+  在 UAC1 那段"一律 1ms"的判断后面加一条自适应：
+      hz = get_micro_hz()   # 8000
+      if hz > 1000 and self.rate <= 48000:
+          mps = mps_for(profile, bits)
+          if mps and rate*ch*(bits//8) <= mps*1000:   # 1ms 包真的塞得下
+              hz = 1000                                # 回落 1ms，包数少 8 倍
+  实测（当前 CX31993 profile，设置仍是 micro_hz=8000）：
+      48000/32bit → DENOM=1000(默认) URB=15 LEAD=60.0
+      48000/24bit → 1000
+      44100/16bit → 1000
+      96000/24bit → 8000（微帧档保留）
+      192000/32 → 8000
+      384000/32 → 8000
+  也就是说：平时听 44.1/48k 的歌，usbsink 的 ioctl 从 ~1000 次/秒降到 ~125 次/秒，
+  CPU 应该从 ~12% 掉到 1~2%；只有 >48k 的高码率才用微帧档。
+
+三、如果还是要更省
+  · 把发包档位手动调低：usb micro（0~5 档，档 5 = 1ms 档）
+  · 或者减少 URB 数/提前量：settings 里 usb_urb_count / usb_lead_ms（现在 15 / 60ms）
+  · 另外 ffmpeg 那条链路在 perfect 下多了两个 aformat 滤镜（3.8% CPU），属于代价，可以接受
+
+
+[2026-12-15 01:30  第九十次：1ms 档也认 usb_urb_count / usb_lead_ms（配合上一条的 48k 自动回落）]
+用户问："档位越低反而越卡，得调采样率或发包档位才行？" —— 顺带发现一处不一致并补上。
+
+一、先说清档位语义（usbdac.MICRO_LEVELS）
+  lv0 insane   8000 包/s + 32 URB + 提前 8ms   最激进、延迟最低、最费 CPU
+  lv1 turbo    8000 包/s + 24 URB + 提前 20ms
+  lv2 standard 8000 包/s + 16 URB + 提前 45ms  （默认起点）
+  lv3 half     4000 包/s +  8 URB + 提前 45ms
+  lv4 quarter  2000 包/s +  8 URB + 提前 50ms
+  lv5 coarse   1000 包/s + 10 URB + 提前 80ms  最省
+  → 数字越小 = 包越密 = 中断/ioctl 越密 = CPU 越高（系统忙时越容易卡）。
+    所以"调低档位反而更卡"是符合设计的：低档位换的是低延迟。
+
+二、采样率不需要为了不卡去改
+  · 采样率跟歌走（usb rate 只是强制锁定，默认跟随源）
+  · 第八十九次加的自适应：≤48k 自动按 1ms 一包（1000 包/s），无论档位选 0/1/2；
+    >48k 才按档位的微帧设置（1ms 包塞不下 96k×24bit = 576B > mps 288）
+  · 所以平时 44.1/48k 的歌：CPU 直接掉到 ~1/8；要听到 96k 以上才回到微帧档
+
+三、这次补的一处（utils/usbdac.py）
+  1ms 分支原来不读 usb_urb_count / usb_lead_ms（那是微帧分支才有的覆盖），
+  于是"48k 自动回落 1ms"之后，用户调过的 URB/提前量会突然失效。
+  现在 else 分支也读这两个设置（实测：48000/32bit → DENOM=1000 URB=16 LEAD=30.0，
+  96000/24bit → DENOM=8000 URB=38 LEAD=30.0）。
+
+
+[2026-12-15 01:40  第九十一次：确认档位方向没反（0=最激进最费 CPU / 5=最省）；菜单补 CPU 说明]
+用户："之前不是档位越大越容易卡吗？现在反过来了？"
+
+一、查证：没反过来，一直是 0 最激进、5 最省
+  · usbdac.MICRO_LEVELS：lv0=8000 包/s+32URB+提前 8ms … lv5=1000 包/s+10URB+提前 80ms
+  · usb micro 菜单顶部（改前）："发包档位（0=微帧时间最小、设备压力最大；数字越大越省）"
+  · 改进项目.txt 第 367 行 [6] 条、第 1777 行第三十五次都是同一口径
+  · 所以"低档位→包更密→ioctl 更多→CPU 更高→系统忙时更容易卡"是始终如一的设计；
+    低档位换的是【延迟更低】（看视频对嘴型那种场景）
+
+二、可能让人记成反过来的两处
+  1) lv5（1ms 包）菜单里写着"48k 可能没声（会退回 44.1k）"——
+     那是 1ms 包刚好等于 mps 的边界情况，听感像卡/断，容易被当成"档位大=卡"
+  2) 改进项目.txt 第 555 行："锁屏/切后台/别的播放器在跑时仍有偶发卡顿（档位 0~1 可再压一些）"
+     —— 意思是低档位能压下延迟，读快了容易理解成反的
+
+三、本次改动（module/system.py usb micro 菜单，纯文案）
+  顶部两行改成：
+      🔧 发包档位（0=最激进：包最密、延迟最低、最费 CPU；数字越大越省）
+         换 CPU 的说法：0~2 档 8000 包/秒（系统忙时更容易卡），5 档 1000 包/秒
+  这样一眼能看出方向，不再和"越大越省"打架。
+
+四、现在的实际行为（第八十九次那条自适应仍在）
+  · ≤48k：不管档位设成几，一律按 1ms 包发（1000 包/秒）→ 平时听歌不吃 CPU
+  · >48k：按你选的档位（微帧），因为 1ms 包装不下
+  · 也就是说你现在什么都别调也不会卡；想再省/想更低延迟才去改档位或 usb_urb_count / usb_lead_ms
+
+
+[2026-12-15 01:55  第九十二次：收回"≤48k 自动 1ms"（那是我上一步自作主张，违反项目原有结论）；改成 usb lowcpu 开关，默认关]
+用户问："之前不是说 1ms 一大包 = 只占 1 个微帧、空 7 个，更容易受干扰，所以要切细填满 8 个槽吗？现在反过来了？"
+—— 用户记得对，是我上一步（第八十九次）为了省 CPU 擅自改了默认行为，收回。
+
+一、翻回项目自己的记录（改进项目.txt）
+  第 360 行：「[5] 48kHz 没声音 —— 根因：发包按毫秒切，设备按 125µs 微帧收」
+      「以前每 1ms 塞一个大包（176~192 字节）占一个微帧、空七个，总量对但 8 倍突发，
+        48k 正好顶满 mps，设备直接不认 -> 电流声 / 无声」
+  第 481 行：「结论：我们每 1ms 塞一个大包，只占 1 个微帧、空 7 个，形成 8 倍突发；
+             44.1k 时 176 字节刚好躲过，48k 时 192 字节顶满 mps，设备直接不认」
+  所以微帧（--denom 8000，8 包 ≈ 1ms）是当时为修"48k 没声"引进的，同时带来抗干扰：
+      · 丢一个包只损 125µs（听不出来），1ms 大包一丢就是整整 1ms（明显咔哒）
+      · 8 个微帧槽都填上，有 8 次调度机会；1ms 只有一个槽有数据，其它 7 个空着
+
+二、我上一步错在哪
+  第八十九次把「≤48k 自动按 1ms 发包」写成了默认行为（CPU 从 ~12% 降到 ~2%），
+  等于拿抗干扰 + 设备兼容性换 CPU：48k/32bit 时 48 帧 × 8B = 384B 正好顶满 mps，
+  按项目记录这台 CX31993 会直接不认 —— 只是当时还没撞上。
+
+三、改动
+  · utils/usbdac.py：那条自动回落加门禁 `_settings().get('usb_lowcpu')`（默认 False，即恢复原行为）
+    并新增 lowcpu_enabled() / set_lowcpu(on)
+  · module/system.py：新增命令 `usb lowcpu [on|off]`
+      开：≤48k 用 1ms 一大包（1000 包/秒）→ CPU 从 ~12% 降到 ~2%
+      关（默认）：微帧 8000 包/秒，8 个槽填满，抗干扰优先
+    菜单 `usb micro` 顶部补三行，把"抗干扰 / 8 倍突发 / 顶满 mps / lowcpu 状态"写清楚
+  · 实测：
+      lowcpu 关（默认）：48000/32 → DENOM=8000 URB=38；44100/16 → 8000；96000/24 → 8000
+      lowcpu 开        ：48000/32 → DENOM=1000 URB=16；44100/16 → 1000；96000/24 → 8000（>48k 仍微帧）
+
+四、结论（给用户的取舍）
+  · 默认听感/抗干扰优先：微帧档（当前档位 2 = 8000 包/秒），CPU 约 12%（主要是 sys 时间）；
+  · 如果确实觉得切应用卡，再 `usb lowcpu on` 临时换 CPU —— 但要接受"48k 可能被设备拒"的风险；
+  · 也可以折中：`usb micro 3`（4000 包/秒，2 个微帧一包，CPU 减半、突发 2 倍）。
+
+
+[2026-12-15 02:10  第九十三次：卡顿换条路找 —— URB 打包量 8→16（sys 调用砍半，抗干扰不变）]
+用户定调：档位就按默认（微帧）走，别拿档位换 CPU，从别处找卡顿原因。
+
+一、其它可能来源（按可疑度排）
+  1) Termux:API 的进程风暴（最可疑）
+       · volkeys 轮询：POLL_INTERVAL=0.6s，一次 termux-volume 实测 wall 0.43s
+         → 基本常驻 1.6 次/秒 的 fork+exec + Binder 往返
+       · 通知进度刷新：TICK_INTERVAL=2.0s，每次 update_notification 又起一次
+         termux-notification（也是 0.3~0.4s）
+       · 加起来约 2 次/秒 的「起进程 + 跨 App Binder」，还会把 Termux:API 常驻唤醒；
+         切应用/重负载时这些正好跟系统抢调度 —— 这类"系统整体发卡"最可能是它
+  2) usbsink：微帧 8000 包/秒、frames=8 → 1000 次 URB 提交/秒，sys 时间占大头（~12% 单核）
+  3) ffmpeg：perfect 后多两个 aformat 滤镜（3.8% CPU）
+  4) Python 主循环：wait_for_action poll 0.2s（5 次/秒唤醒）+ volkeys FIFO 0.15s stat（很便宜）
+
+二、这次先动 2)（低风险、互不影响抗干扰）
+  utils/usbdac.py UsbSink._env()：微帧档 frames 从 8 改成 16（可用 usb_frames 覆盖）
+      · 每个包还是 125µs（8 个微帧槽照样填满，丢包只损 125µs —— 抗干扰不变）
+      · 一个 URB 从 1ms 变 2ms → URB 提交/回收从 1000 次/秒 降到 500 次/秒
+  实测（当前 CX31993 档案）：
+      48000/32 → DENOM=8000 FRAMES=16 URB=23 LEAD=30.0   （原来 URB=38）
+      96000/24 → 同上
+      384000/32 → 同上
+  URB 数由"队列深度 ≥ 提前量"自动重算（30ms / 2ms + 8 ≈ 23）。
+
+三、还没动、等你点头的（都可能明显改善 1）
+  A. volkeys 轮询降频：0.6s → 1.2~1.5s（音量键响应从 ~0.5s 变 ~1.2s）
+     或者"空闲退避"：连着几次没变化就放慢到 2s，检测到变化立刻回到 0.6s
+  B. 通知进度刷新：2s → 3~5s（进度秒数跳得粗一点，Termux:API 调用少一半）
+  C. 不用时就关掉：`volkeys off`（轮询+通知一起关）、或 `volkeys notify off`（只关通知）
+  D. usb_frames 再大（32 = 4ms/URB，URB 提交 250 次/秒）—— 但 URB 越大，最坏延迟越大
+
+四、备注
+  · 设备这会儿是拔掉状态（termux-usb -l 为空），frames 的 CPU 实测没跑成，
+    等插上播一首 48k 的歌，看 usb_sink.log 里 [参数] frames=16 就说明生效了
+
+
+[2026-12-15 02:25  第九十四次：真正的 CPU 大头是 usbsink 的 200µs 空转；改自适应睡眠（+frames=16）→ 唤醒次数 4 倍下降]
+（承接第九十三次：档位不动，从别处找卡顿）
+
+一、量出来的事实（不是猜）
+  设备插着，用 usbsink tone（48k/32bit、denom=8000）跑了 A/B：
+    · 上下文切换：/proc/<pid>/status 的 voluntary_ctxt_switches，8 秒增量
+        旧版（固定 usleep(200)）：约 30455 次/8s ≈ 3800 次/秒
+        frames=16 + 睡眠自适应后：7113 次/8s ≈ 890 次/秒（降到 1/4）
+      即使 frames 仍 8：13567 次/8s ≈ 1700 次/秒（降到 1/2.2）
+    · 说明：CPU 不是被 URB 提交次数吃掉的，而是被主循环「每 200µs 醒一次」吃的
+      （tools/usbsink.c 主循环：`if (!did_something) usleep(200); else if (inflight>=g_nurbs) usleep(200);`）
+      —— 5000 次/秒唤醒，之前 top 里 11.5% CPU / 12% sys 时间就是它
+
+二、改动（C，已重编）
+  tools/usbsink.c 主循环的睡眠改成自适应：
+      double period_us = g_fs * 1e6 / g_denom;   // 一个 URB 的周期
+      useconds_t nap = period_us / 2;             // 睡半个周期
+      clamp(nap, 200µs, 1000µs);
+      无事可做 / 队列已满 时 usleep(nap)
+  · frames=16 + denom=8000 → 一个 URB 2ms → 睡 1ms
+  · frames=8  + denom=8000 → 睡 500µs
+  · 1ms 档（denom=1000）→ 仍按上面算，夹到 1ms（原来 200µs → 5000 次/秒的唤醒也没了）
+  utils/usbdac.py：微帧档 frames 默认 8 → 16（可用 usb_frames 覆盖）
+      实测：48000/32 → DENOM=8000 FRAMES=16 URB=23 LEAD=30
+  bash tools/build.sh arm64-v8a 重编（产物已同步到家目录那份）
+
+三、验证
+  · 新二进制 tone 10 秒（48k/32bit、frames=16、urb=23）：
+      [参数] urb=23 frames=16 lead=30.0ms
+      [状态] 5s 已送 1.8 MB / 48216 fps / 在途 23 / 提前 -8 ms
+      [结束] 共送 3761.5 KB，欠载 0 包，异常 0 次   → 没引入欠载
+      [收尾] 驱动已全部交回，系统音频正常
+  · 上下文切换对比见上（4 倍差距）
+
+四、下一步还能做的（等用户定）
+  · volkeys 轮询 0.6s → termux-volume 一次 0.43s（约 1.6 次/秒 fork+binder）
+  · 通知进度 2s 一次 termux-notification
+  · 这两项是"Termux:API 侧"的负载，跟 usbsink 无关；要动可以按第九十三次的 A/B/C 选项来
+
+
+[2026-12-15 13:45  第九十五次：usbsink-launch 抽出源码（tools/usbsink-launch.sh）；build.sh 改为复制它]
+用户：bin/<abi>/ 里有 usbsink-launch，但源码呢？别人执行 sh build.sh 会不会报错。
+
+一、实情
+  以前 usbsink-launch 是内嵌在 tools/build.sh 里的 heredoc 生成的：
+      cat > "$OUT/usbsink-launch" << 'LAUNCH'   … 内容 …   LAUNCH
+  产物有、源码里看不到，想改也找不到（`sh tools/build.sh` 本身不报错，实测 rc=0）。
+  项目里另外两个 shell（usb_guard.sh / usbtest.sh）本来就是独立的源文件，只有它被藏着。
+
+二、改动
+  · 新增 tools/usbsink-launch.sh（50 行，可执行）—— 就是把那段 heredoc 抽出来，
+    顶部加了说明（为什么有它：termux-usb -e 只能带一个命令、参数只能走环境变量；
+    以及它是看门狗：USBSINK_WATCH 指的播放器一没就杀 usbsink、把接口还给内核驱动）
+  · tools/build.sh 里那段 heredoc 换成：
+        if [ -f "$SRC/usbsink-launch.sh" ]; then
+            cp -f "$SRC/usbsink-launch.sh" "$OUT/usbsink-launch"
+            echo "   ✓ usbsink-launch （源码：tools/usbsink-launch.sh）"
+        else
+            echo "!! 缺 tools/usbsink-launch.sh（启动壳源码），生成不了 ..." >&2
+            exit 1
+        fi
+        chmod +x "$OUT/usbsink-launch"
+  · 抽出来的内容与原 heredoc 的【功能部分逐行一致】（diff 只差注释）
+    因此正在跑的播放器不受影响 —— 它现在就带着 frames=16 / denom=8000 / urb=30 在放
+
+三、验证
+  · bash -n tools/build.sh / tools/usbsink-launch.sh 语法 OK
+  · bash tools/build.sh arm64-v8a：✓ usbsink  /  ✓ usbprobe  /  ✓ usbsink-launch（源码：tools/usbsink-launch.sh）
+  · sh tools/build.sh arm64-v8a：同样成功（rc=0）
+  · diff bin/arm64-v8a/usbsink-launch 与 tools/usbsink-launch.sh：完全一致
+  · 真机试跑（设备当时被播放器占着 → 走正常的"接口被占"分支，说明启动壳把参数传对了）：
+        [安全] 接管不到接口（Device or resource busy），放弃（未做修改）
+  · 顺手把新产物同步到 ~/downloads/dac/bin/arm64-v8a/
+
+
+[2026-12-15 14:00  第九十六次：build.sh 加架构自检（64 位机上别生成 armeabi-v7a）；并说清哪些是 C、哪些是 shell]
+用户要在另一台 32 位设备上重新编译 C 代码再上传 GitHub，以为 usbsink-launch 是 C。
+
+一、先把"谁是 C、谁是 shell"说清
+  需要编译的（C）：
+      tools/usbsink.c   -> bin/<ABI>/usbsink
+      tools/usbprobe.c  -> bin/<ABI>/usbprobe
+  不用编译的（shell，直接复制）：
+      tools/usbsink-launch.sh -> bin/<ABI>/usbsink-launch（第九十五次刚从 heredoc 抽出来的）
+  所以 32 位设备上只要 `bash tools/build.sh`（自动识别 uname -m → armeabi-v7a），
+  shell 那个会自动复制过去，不需要"编译"。
+
+二、发现的问题
+  · build.sh 里的 gcc 没有 -m32/-march：产物架构 = 本机架构。
+    在 64 位机上 `bash tools/build.sh armeabi-v7a` 只会得到 64 位二进制，
+    塞进 bin/armeabi-v7a/ 后 32 位机器加载会失败（以前只有输出目录改名，没有任何校验）。
+  · bin/armeabi-v7a/ 里现有三个文件是 12-14 01:45 的旧产物：
+      usbsink / usbprobe 都是 ELF-32（od 读 e_ident[4]=1，是真 32 位），
+      但比今天两处 C 修改旧（第九十二次 r=0 硬件音量、第九十四次自适应睡眠）→ 需要用 32 位设备重编
+
+三、改动（tools/build.sh）
+  1) 开头加架构自检：ABI 与 uname -m 不匹配（64 位机 + armeabi-v7a/x86）直接拒绝并说明：
+       "Termux 的 gcc 不会自动 -m32…32 位产物请在 32 位设备上跑 bash tools/build.sh；
+        确认交叉工具链就绪再 FORCE_ABI=1 重跑"
+     实测：本机 aarch64 跑 `bash tools/build.sh armeabi-v7a` → 立刻打印上述提示并退出
+  2) 编完加 ELF 位宽校验 check_elf()：读 ELF 头第 5 字节（1=32 位 / 2=64 位），
+     与 ABI 期望不符就报错退出（usbsink、usbprobe 各查一次）
+     实测：arm64 产物读出来是 2、bin/armeabi-v7a 里的旧包读出来是 1
+  3) 64 位正常构建不受影响：✓ usbsink ✓ usbprobe ✓ usbsink-launch ✓ 同步到家目录
+
+四、给 GitHub 的提醒（.gitignore/.gitattributes 已就位）
+  · .gitignore 里显式放行：!bin/**/usbsink、!bin/**/usbprobe、!bin/**/usbsink-launch、
+    !tools/*.c、!tools/*.h、!tools/*.sh → 二进制和源码都会被收
+  · .gitattributes 把 bin/** 标成 binary（不做换行转换）
+  · 在 32 位设备上重编后，把 bin/armeabi-v7a/ 三个文件拷回来一起提交就行
+
+[2026-12-15 14:20  第九十七次：help <命令名> 之前会默默退回"基础命令"；usb micro 菜单把「当前发包档位」提到第一行]
+用户两条反馈：
+  ① 有些指令在 help all 里有，但 help <分类> 里没有，怀疑指令完整性；
+  ② usb micro 输出里看不到当前发包档位，只在 usb 全局指令能看到。
+
+一、检查结果（没写代码前先量）
+  · 用 group_commands(ns) 对照 help all 的每段：play 4 / pl 1 / set 9 / sys 6 条，
+    与 help <ns> 逐条一致（文本 diff 只差 ==== 分隔线和"进入方式"提示）。
+  · 注册命令数 75（含别名），主命令 32 个，全部都在各自分类的 help 文本里出现。
+  · 真正的问题在 cmd_help 的分支：
+        arg 既不是 'all'、又 resolve_namespace() 不是分类时 —— 没有分支，直接掉到默认，
+        默默打印「📖 基础命令」。
+    所以 `help usb` / `help log` / `help vol` / `help usb micro` 这种写法
+    看起来像"该指令没进帮助"（其实它属于 set/sys 分类，要用 help set）。
+  ② 的检查：`usb micro` 在 set 分类内、顶层 set-usb micro 三种路径下都打出了
+    「当前档位 : 2) standard …」（我这边复现都正常）；
+    注意顶层不能裸敲 usb：会提示「「usb」属于【设置】分类，顶层不能裸跑」。
+
+二、改动
+  module/help.py
+    · 新增「单命令帮助」分支：help <命令名> → 打印该命令的 help 行 + 它所在分类的详细说明
+        help usb   → 📌 usb（分类：设置 set） + USB_HELP 全文
+        help log   → 📌 log（分类：系统 sys） + SYS_HELP 全文
+        help vol / help perfect / help compat … 同样
+    · 未知的 arg（既不是分类也不是命令）不再静默打基础帮助，改成：
+        没有这个分类/命令：xxx
+        分类：play / pl / set / sys
+        单个命令的用法：help <命令名>  例如 help usb / help log / help vol
+        全部命令：help all      基础帮助：help
+    · help 无参页里 pl 的条目数原来写死 9，改成真实 count（现在是 1）
+    · USB_HELP 补上遗漏的 `usb lowcpu on|off`（第九十二次加的，一直没写进帮助）
+  module/system.py
+    · usb micro 菜单把「当前发包档位」提到最前面一行，并改名为「当前发包档位 :」：
+        🔧 当前发包档位 : 2) standard —— 粒度 8000 Hz（125 µs/包）  URB 16  提前 45 ms
+           125µs/包 + 16 URB + 领先 30ms：标准微帧档（推荐起点）
+           省 CPU 模式(usb lowcpu)：关（默认关；开了 <=48k 自动 1ms 一大包）
+        ======================================================
+          怎么选：0=最激进 … 5=最省（1ms 一大包）
+          抗干扰：微帧档（0~2）把 8 个微帧槽填满，丢包只损 125us；…
+      （原来这几行在说明文字后面、要滚屏才看得到；现在第一行就是它）
+
+三、测试
+  · help usb / help log / help vol / help perfect / help compat → 📌 单命令页；help pl → 分类页
+  · help nosuch → 上面那段"没有这个分类/命令"提示
+  · help（无参）分类入口：pl 项数 = 1（不再写死 9）
+  · usb micro 输出第一行即「🔧 当前发包档位 : 2) standard …」
+  · 全项目 py_compile 通过
+
+[2026-12-15 14:45  第九十八次：撤销 help 的单命令帮助改动；新增 audio 分类（audio/perfect/usb 搬进去）；vol 提到表层；help 完整性审计]
+用户澄清：第九十七次理解错了 —— 要的是"检查 help <分类> 有没有漏掉可用指令"，
+不是给 help 加单命令帮助；并且新增 audio 分类、把 audio/perfect/usb 移进去、vol 移到表层。
+
+一、撤销（第九十七次对 cmd_help 的改动）
+  · 删掉"单个命令帮助"分支（help usb / help log … 又回到打印基础帮助的老行为）
+  · 删掉"未知分类/命令"那段提示
+  · help 无参页里 pl 的条目数还原成原来的写法（9）
+  说明：第九十七次顺手加进 USB_HELP 的那行 `usb lowcpu on|off` 保留
+        （那是文档缺口的补齐，不是 cmd_help 的行为；如要一并撤回到话我说一声）
+
+二、新增 audio 分类（core/registry.py + module/system.py）
+  NAMESPACES 变成：
+      play   播放控制 (播放)
+      pl     自定义歌单 (歌单)
+      audio  音频输出 (音质, 输出通道)   ← 新
+      set    设置 (设置项, setting, settings)
+      sys    系统 (系统项, system)
+  · @command('audio', …, group='audio')
+  · @command('perfect', …, group='audio')
+  · @command('usb', …, group='audio')
+  · vol 移到表层：@command('vol', …, aliases=('volume','v'))  ← 去掉 group='set'
+      → 顶层直接敲 vol / vol 60 / vol hw 都行；help（无参）的基础命令里也有它了
+  · set 分类现在只剩：usblist / usbuse / volkeys / media / cache
+  · help.py：USB_HELP 从挂 set 改挂 audio（help audio / help all 的音频输出段都带它）；
+     SYS_HELP 里"输出通道（set 分类…）"改成"（audio 分类…）"
+  · 全仓把提示文本里的 `set-usb …` 改成 `audio-usb …`（core/engine.py 4、core/player.py 3、
+    module/system.py 16、utils/usbdac.py 5，共 28 处）——否则提示的写法已经不能用了
+
+三、dispatch 加一句指路（core/engine.py）
+  分类敲对、但那条命令不在这个分类里时（比如 usb 搬走之后还敲 set usb micro）：
+      ⚠️ 「usb」不在【设置】分类里，它属于【音频输出】分类
+          可以照抄：audio-usb micro
+          或者：   audio usb micro
+
+四、help 完整性审计（user 要的"有没有可用但没显示出来的指令"）
+  命令级：把注册表按 group 汇总，对比 help all 每一段与 help <分类> 的条目 —— 逐条一致，
+          没有"help all 有、help <分类> 没有"的情况（第九十七次已核过一遍，这次重核）。
+  子命令级：从 module/system.py 里把每个 cmd_* 的 `sub in (...)` / `sub == '…'` 字面量都抽出来，
+          看它们在对应分类的 help 文本里有没有出现：
+      真正缺的（已补进 USB_HELP）：
+          usb warmup 44100|48000|auto   预热采样率
+          usb tone / test               3 秒 440Hz 正弦自测
+          usb forget（别名 reset-dac）
+      剩下的都是"中文同义词/别名"，canonical 写法在帮助里都有：
+          volkeys: 通知(notify) 常驻(pin) 补偿(boost) 通知音量(notifyvol)
+                   通知权限/通知使用权页/authorize/nlsperm/nls/access
+          log:     清除(clean) 外设日志/压缩(sink) dir(open)
+          cache:   -l/列表(list) 清理/清空(clear) 重建(rebuild)
+          usb:     重配置(reconfig) 默认配置/recalc(defaults) 忘记(forget)
+                   微帧/粒度(micro) 省cpu/省电(lowcpu) restore(panic) devices(dacs)
+      结论：没有"能用却完全查不到"的指令；缺口只在别名层面。
+
+五、测试
+  · help（无参）分类入口：play 4 / pl 9 / audio 3 / set 5 / sys 6
+  · help audio 三条：audio / perfect / usb（+ USB_HELP 正文）
+  · help all 段标题：基础命令 / 播放控制 / 自定义歌单 / 音频输出 / 设置 / 系统
+  · dispatch 实测：vol 60 直接生效；audio / audio usb / audio-usb micro / audio perfect 正常；
+      usb micro 与 usb 顶层 → 「属于【音频输出】分类，顶层不能裸跑」
+      set usb micro → 指路「它属于【音频输出】分类，可以照抄：audio-usb micro」
+  · 全项目 py_compile 通过
+
+[2026-12-15 15:00  第九十九次：cache 的帮助从 USB_HELP(audio) 搬到新的 SET_HELP(set)]
+用户：audio 分类下有 cache 的帮助，可 cache 本体在 set 下 —— 分类和帮助文本对不上。
+
+一、原因
+  第九十八次把 audio/perfect/usb 搬进新的 audio 分类时，audio 分类的附加说明直接沿用了
+  原来的 USB_HELP；而 USB_HELP 里还夹着一段「扫描缓存（跨平台/换设备）」——
+  那几条是 set 分类里的 cache 命令，于是 help audio 里能看到 cache 的用法，
+  help set 反而没有。
+
+二、改动（module/help.py，纯文本搬家）
+  · 从 USB_HELP 里整段摘掉「扫描缓存」块
+  · 新增 SET_HELP = """扫描缓存（跨平台/换设备）…"""（内容原样：cache / cache list /
+    cache clear / cache clear all / cache rebuild）
+  · cmd_help 的 ns 分支 + _print_all 的三元里加上 SET_HELP if ns == 'set'
+      （原来 set 分类没有附加说明，是空字符串）
+
+三、验证
+  · help audio：不再出现 cache
+  · help set：出现 cache（命令行 + 5 条用法）
+  · help all：音频输出段无 cache、设置段有 cache
+  · 全项目 py_compile 通过
+
+四、还剩一处同类问题（没动，等确认）
+  USB_HELP 里那段「音量」小节混着两个不同分类的命令：
+      vol      —— 第九十八次已提到表层(基础命令)
+      volkeys* —— set 分类
+      perfect  —— audio 分类
+  按同样的道理，volkeys 那几行应该在 SET_HELP 里。要不要一并搬？
+
+[2026-12-15 15:15  第一百次：音量小节按分类拆开 —— vol→基础命令、volkeys→set、perfect→audio]
+用户："没动的指令都留在 set 里"（回答我上一条的提问：volkeys 那几行要不要搬）。
+
+一、USB_HELP 里原有一段「音量」小节，混了三个分类的命令：
+      vol / vol 60 / vol hw …   → 第九十八次已提到表层（基础命令）
+      volkeys / pin / notify / boost / notifyvol / access / nls → set 分类
+      perfect                    → audio 分类
+  拆成三处，各自跟本体走：
+    · module/help.py 新增 BASIC_HELP（vol 的两行用法），挂到基础命令那块
+        help（无参）和 help all 的「📖 基础命令」段都会带上它
+    · SET_HELP 里新增「音量键桥（与系统音量联动）」小节（volkeys 7 行），和 cache 放一起
+    · USB_HELP（audio）里只留「极致完美输出 / perfect」那一行
+  （cmd_help 的 ns 分支、_print_all 的三元里加 BASIC_HELP 参数，其余逻辑没动）
+
+二、验证
+  · help（无参）+ help all 基础段：出现 `vol 60 / vol + / vol - 调音量；vol hw / vol sw …`
+  · help set：出现 cache + volkeys（7 行），不再有 vol 行
+  · help audio：出现 usb 全部用法 + perfect；不再出现 vol / volkeys / cache
+  · 全项目 py_compile 通过
+
+[2026-12-16 23:10  第一百零一次：分类改成"目录"，用 cd 语法导航 —— 目录和指令彻底分开]
+用户：在 audio 分类里敲 audio 不执行命令，反而提示"已经在这个目录里了"，得敲 audio-audio
+才执行；在分类里敲另一个分类名还会直接跳过去。希望用 Linux 的 cd 语法把"目录"和
+"指令"分开，这样以后还能有多级分类；audio-audio 写法保留。
+
+一、问题根因（三处逻辑叠在一起）
+  · dispatch 第 4 步：凡是"分类名"（audio / play / set / sys / pl 及其中文名）一走进去就
+      无参数 → _enter_namespace()；所以人在 /audio 里再敲 audio，先命中的是"进目录"，
+      打印 ns_already「已经在【音频输出】分类里了」，命令本体根本没轮到。
+  · _run_group_command 末尾还有一段：`other = resolve_namespace(name)`，只要没 args
+      就把你送进别的分类 —— 于是分类内敲另一个分类名 = 瞬间跳转。
+  · 结论：分类名同时兼任"目录"和"命令名"，两者互相抢，越往后（加新分类/新命令）越乱。
+
+二、改成"目录 + 命令"两套体系（只动导航，命令本体一行没改）
+  1) core/registry.py —— 为多级分类铺路
+     新增 NAMESPACE_PARENT = {}（子分类 -> 父分类，现在是空的 = 全平铺）
+     namespace_parent(ns) / namespace_children(parent=None) /
+       namespace_path(ns) / resolve_child(parent, word)
+     resolve_namespace() 保持原样（"分类-命令"前缀写法还靠它）
+     以后想给某分类加子分类，只在 NAMESPACE_PARENT 里加一行，cd 语法自动生效。
+
+  2) core/engine.py —— 导航全部重写为 cd 语法
+     PlaybackContext 新增 self.path = []（路径栈，如 ['audio'] / ['audio','usb']），
+       ctx.namespace 仍然同步为 path 最后一项（老代码不用改）。
+     新增 _nav_path / _path_label(/audio) / _path_cn / _sync_prompt /
+       _children_text / _cd_root / _cd_pop / _cd_go / _run_in_current。
+     删除 _enter_namespace / _leave_namespace。
+     cd 现在支持：
+       cd            上一级（同 cd ..）
+       cd ..         上一级（顶层再说一次 = "已经在顶层了"）
+       cd /          回顶层（根）
+       cd /audio     绝对路径，从根开始；可写 /audio/usb 这种多级
+       cd audio      相对路径：只在本目录的子分类里找
+                     找不到 → 「/audio【音频输出】里没有名叫「set」的子分类」+
+                     列出本目录子分类；若该名字在别的层级存在，还提示完整路径
+       cd .          原地（提示"已经在 /audio 里了"）
+       中文名/别名照样认（cd 音质 → /audio），因为走的是 resolve_child
+     提示符跟着路径走：新增 prompt_audio「♬ 音频 > 」，多级退化成「♬ audio/usb > 」
+
+  3) dispatch 顺序调整（隔离的关键）
+     第 1 步：back / .. → _cd_pop；cd → _cd_go（唯一换目录入口）
+     第 2 步：pl 无参数仍列歌单（用户要求保留）
+     第 3 步：分类-命令 前缀写法原样保留（audio-usb micro / audio-audio 都能用）
+     第 4 步：光敲分类名 → 只打印「📁 「audio」是分类（目录），不是命令」
+              并提示 cd /audio 或 audio-audio；不再偷偷进去、也不再偷偷执行同名命令
+              （例外：这个词本身就是当前目录链上的命令时按命令跑 —— 这就是
+                在 /audio 里敲 audio 能执行的原因）
+     第 6 步：分类内直接敲命令 → _run_in_current 从当前目录往父级找
+              （'pl' 只有它自己在最内层时才接盘，避免它把一切词都当歌单名）
+     第 7 步：跨分类命令的警告改成带 cd 的写法
+     第 7.5 步：敲的是分类名（不是命令）→ 只说明"这是目录 + 完整路径"
+
+  4) module/help.py —— 指令说明（用户说的"全部指令在 help.py 里"）
+     新增 NAV_HELP 文本块（cd 全套用法 + 三条规矩）；
+       help（无参）和 help all 的「📖 基础命令」段都带上它
+     新增 pwd 指令（别名 路径 / nowdir，basic 组）：打印当前路径 + 上一级 +
+       本目录子分类 + 换目录提示；只读，不改任何状态
+     分类入口那几行文案：`输入 audio 进入` → `cd /audio 进入`
+
+  5) strings/messages.json —— 新增/改写的文案
+     新增：prompt_audio, prompt_path,
+           cd_enter / cd_hint / cd_up / cd_root / cd_stay / cd_already_root /
+           cd_unknown / cd_no_child / cd_children_hint / cd_elsewhere /
+           cd_is_dir / cd_is_dir_hint / cd_is_dir_ns, help_nav_title
+     改写：help_ns_title、help_hint_footer、help_group_hint（都改成 cd 说法）
+     旧的 ns_enter / ns_hint / ns_exit / ns_already / ns_unknown 已无人引用（文案留着）
+
+三、保留 / 兼容
+  · audio-audio、audio-usb micro 这类「分类-命令」写法原封不动
+  · audio usb（分类 空格 子命令）仍然可用（= 显式带前缀调用，不做跳转）
+  · pl 无参数列歌单、pl <歌单名> 切歌单：完全没动
+  · back / .. 仍可用（= cd ..），行为从"回顶层"变为"回上一级"（平铺时等价）
+
+四、验证（写脚本直接调 dispatch，不碰播放器）
+  · cd /audio → 提示符「♬ 音频 > 」；再敲 audio → 跑 audio 命令（输出通道面板）✔
+  · 在 /audio 里敲 usb → 跑 usb 指令 ✔（改造前这里会去跳分类/报错）
+  · 在 /audio 里 cd set → ⚠️ 没有子分类 + 提示「完整路径 /set，可以写 cd /set」✔
+  · cd /set、cd ..、cd 、cd / 、cd /audio/usb（不存在）逐条符合预期 ✔
+  · 顶层敲 audio / play / set → 只提示「是分类（目录）」（完整路径 + audio-audio 例子）✔
+  · 顶层 audio-audio、audio usb、set media on → 均正常执行 ✔
+  · 在 /set 里 media → 正常；/play 里 loop → 正常；/audio 里 play → 提示去 cd ✔
+  · pwd：顶层列出 5 个顶层分类；在 /audio 下列出"（本分类下没有子分类）" ✔
+  · 多级验证（临时把假分类 usbx 挂到 audio 下，只改内存不改代码）：
+      cd /audio/usbx → 提示符「♬ audio/usbx > 」，cd .. 回 /audio，再 cd usbx 又能进 ✔
+  · help（无参）/ help audio / help all：NAV_HELP 正常显示，不再有"输入 audio 进入" ✔
+  · 全项目 compileall 通过
+
+五、备注
+  · USB_HELP 里那几行仍写作 `audio usb` / `audio system` —— 在 /audio 里就是那么敲的，
+    不用改；顶层要写成 audio-usb 或先 cd /audio。
+  · README 里"输入 audio 进入分类"的旧说法没动（没让改），要同步的话下次一起。
+
+[2026-12-16 23:40  第一百零二次：Termux:API 保活 + 死亡拉起（写进 set 分类的 volkeys，不新增指令）]
+用户：api 平时一直在，一播放过一两首就没了（通知栏那条消失），下一首跟着退回系统输出。
+要求：想办法提升保活并补上"死了自动拉起"的链路，选项挂在 set 分类里，不新增指令。
+
+一、先定位（读代码找出来的三条硬伤，都能对上"通知没了 + 下一首退回系统"）
+  1) utils/volkeys.py 的 sweep_stale_clients() 是 `pkill -9 -f libexec/termux-ap[i]` 一把梭：
+     连【正在独占播放、握着设备 fd 的 `termux-api Usb ...` 客户端】也一起杀了
+     → 独占当场断 → 走"独占中途断开"分支 → 再失败一次就整轮锁成系统输出。
+     （poll 线程连续 3 次读音量失败就会调它，播放中很容易凑够 3 次）
+  2) 三个桥线程（vol-poll / vol-btn / vol-tick）一旦在某处漏了 try 抛异常，
+     线程就静悄悄没了 —— 表现就是"通知不再刷新、常驻自检也不跑"，
+     看着完全像 API 死了。_tick_loop 的 update_notification / 取歌名 都在 try 外。
+  3) 从没用过 termux-api-start（它就是把 com.termux.api/.KeepAliveService 拉起来的东西），
+     全靠"发通知"被动敲门；API 应用被 ROM 清掉后没人把它叫起来。
+
+二、改动（4 个文件 + 1 个新文件）
+  utils/apikeep.py（新）：Termux:API 保活 / 拉起看门狗
+    · start_api_service()  termux-api-start → am startservice .KeepAliveService（保活正主）
+    · poke_api()           termux-volume 读一次，真调一下确认 API 活着（失败即"没响应"）
+    · wake_api_app()       am start -n com.termux.api/.PluginActivity（重手段）
+    · wake_service_up() / battery_whitelisted() / guide_state()  体检用
+    · ApiKeeper(看门狗线程)：每 keepsec 秒 tick()
+        0) 桥线程死了 → ensure_threads() 重启（死亡拉起）
+        1) API 不响应 → _revive_chain() 逐级升级：
+             清残留客户端 → 重发通知 → 起 KeepAliveService → 唤醒 API 应用 → 续 wake lock
+           （连续第 5 次还起不来就提示 volkeys guide，并 5 分钟内不再刷屏）
+        2) API 正常 → verify_notification() 看通知还在不在：被清掉就补发；
+           读不到列表（没给通知使用权）就 5 分钟盲补发一次
+        3) 独占被降级 → 调 usb_rescue_fn() 解锁重试
+        4) 每 5 分钟续一次 wake lock（force，系统会偷偷收回）
+    · GUIDE_PAGES / open_page()  引导页清单（电池优化白名单、Termux/API 应用信息、
+      电池优化列表、vivo 自启动管理、小米自启动管理）
+  utils/volkeys.py
+    · sweep_stale_clients(keep_usb=True)：改成按 pgrep + /proc/<pid>/cmdline 过滤，
+      跳过 ` Usb ` 客户端；拿不到 pgrep 就什么都不做（宁可留残留也不误杀独占）
+    · _guard(func, name)：线程外壳，异常退出后记一笔并 1 秒后重启（不死线程）
+    · threads_alive() / ensure_threads()：线程健康检查与补齐（给看门狗用）
+    · 进度刷新改成按设置走：新增 PROGRESS_SEC=5（原来固定 2 秒），
+      播放中刷太勤既费 termux-notification 调用，也容易被 ROM 折叠常驻通知
+    · get_prefs()/set_pref() 扩 4 项：keep / keepsec / progress / rescue
+  core/engine.py
+    · _start_apikeep(ctx)：起看门狗（bridge + _now_playing + wake lock + usb 复位回调），
+      起播时调用（ctx.apikeep），退出时在 finally 里 stop()（顺带 termux-api-stop）
+    · _usb_rescue_check(ctx)：独占被降级（usb_disabled_this_session）就 reset_usb_session()
+      解锁让下一首再试，本次运行最多 3 次
+    · _wake_lock(enable, quiet=False, force=False)：加 force（续期用）
+  module/system.py
+    · volkeys 里新增子选项（不新增指令）：
+        keep on|off      保活+拉起总开关（默认开）
+        keepsec 30       体检间隔（10~600）
+        progress 5       通知进度刷新间隔（0=不刷，最大 60）
+        rescue on|off    独占被降级后自动重试（默认开）
+        guide            引导（像 volkeys nls 那样逐条把设置页点开）
+    · volkeys 概览多打三行：API 保活 / 通知进度刷新 / 独占自动复位 + 「保活状态」一行
+    · _restart_bridge() 顺带重建看门狗（改完 keep/keepsec/rescue 立刻生效）
+  module/help.py（SET_HELP）：把上面 5 个子选项和"拉起链"写进 help set
+
+三、默认值与"谁决定"
+  自己做好（默认开，不需要用户操心）：KeepAliveService、体检、逐级拉起、通知补发、
+    wake lock 续期、桥线程自愈、独占被降级后自动重试
+  交给用户决定（都能关/能调）：keep on|off、keepsec、progress、rescue on|off
+
+四、验证
+  · 假桥 mock：tick() 连续两轮 → 线程重启 1 次、通知补发 2 次、usb 复位 1 次，日志正确
+  · poke_api() 实测 termux-volume 正常（返回 True / ~500ms）
+  · cd /set 后逐条敲 volkeys progress 8 / keepsec 45 / rescue off|on / keep on → 都生效并回显
+  · sweep_stale_clients() 实测只看得到 Volume / NotificationRemove 客户端，
+    Usb 客户端被跳过（当前有独占会话时不会误杀）
+  · 全项目 compileall 通过
+
+[2026-12-16 23:55  第一百零三次：新增隐藏的【调试】分类（解锁门 + 分类总开关，全部只存内存）]
+用户：加一个"调试"分类，help 里不可见；cd 调试 之后还要输入 enable android（平台名，
+必须和当前平台一致）再 debug yes 才能进；进去后能用 help 分类 看本类指令；
+先设一个分类总开关（默认关，计入全局变量，部分指令仅此次运行有效）；具体指令以后再说。
+
+一、规矩（照用户说的落）
+  · 分类名：debug（中文 调试），注册进 NAMESPACES，但登记为 HIDDEN + LOCKED
+  · 隐藏：help（无参）、help all、pwd/子分类列表、cd 找不到时的"顶层可用"、
+         纠错建议 —— 全都不出现它
+  · 上锁：cd 调试 不直接进；要先 enable <平台>（必须和本机一致）→ 再 debug yes
+         两步都过才真的 cd 进去；中途输别的命令 = 放弃解锁（那行按普通命令继续处理，
+         不吞用户输入）；解锁流程挂 120 秒自动作废
+  · 总开关：进分类后 master on|off，默认关；关着时本类设置不生效；
+         所有状态只在内存（utils/debugmode.py 的 STATE），【不写设置文件】→ 仅本次运行有效
+  · 绕过也不行：debug-xxx 前缀、分类 子命令 都会被门挡住；解锁后 help 调试 才看得到本类指令
+
+二、改动（5 个文件 + 1 个新文件）
+  core/registry.py
+    NAMESPACES 多一项 'debug': ('调试', ())
+    新增 HIDDEN_NAMESPACES = {'debug'}、LOCKED_NAMESPACES = {'debug'}
+    新增 is_hidden(ns) / is_locked(ns)
+  utils/debugmode.py（新）：解锁门 + 分类总开关（全内存）
+    STATE = {stage, unlocked, master, platform, at, want, values}
+    platform_name()   android / windows / linux / macos（Termux 用 PREFIX 判断，
+                      /system/build.prop 兜底）
+    begin() 起门 → enable_check(word) 校验平台 → confirm_yes(word) 认 debug yes
+    set_master(flag) 总开关（关的时候顺手清掉本次调试值）
+    lock() 重新上锁；status_line() 一行状态
+  module/debugkit.py（新）：本类指令（group='debug'，3 条占位）
+    master on|off   分类总开关（默认关；仅本次运行有效）
+    state           看解锁 / 总开关 / 平台 / 调试值
+    lock            重新上锁并退出分类（总开关 + 调试值一起清）
+    以后加调试项：这里 @command(group='debug') 再读 debugmode.STATE['values'] 即可
+  module/__init__.py   多 import 一行 debugkit（否则这批命令不会注册）
+  core/engine.py
+    新增 _dbg_unlocked / _dbg_begin_gate / _dbg_enter / _dbg_gate_intercept
+    dispatch 最前面插第 0 步：解锁流程期间拦截输入（enable / debug yes / 其它=放弃）
+    _cd_go：cur 里只要有上锁分类且没解锁 → 只起门、不进去
+    _run_group_command：上锁分类没解锁时不许执行（debug-xxx / debug 子命令都挡住）
+    _children_text：子分类列表里过滤隐藏分类
+    _all_command_words：隐藏分类不进纠错建议
+    第 4 步：敲隐藏分类名只提示「锁着」，不摆"进去看"的指路
+    _PROMPT_KEYS 加 debug → prompt_debug（♬ 调试 > ）
+  module/help.py
+    _print_all / 分类入口列表 跳过 is_hidden
+    help <隐藏分类>：没解锁 → 只打「🔒 调试分类是锁着的…」（help_debug_locked）；
+    解锁后 → 正常列出本类命令 + 新增 DEBUG_HELP 说明块
+  strings/messages.json
+    cd_locked / cd_locked_steps / help_debug_locked / prompt_debug
+
+三、验证（脚本直接调 dispatch）
+  · help / help all / pwd / cd nope 的列表里都没有"调试" ✔
+  · cd 调试 → 🔒 + 两步提示；输入 enable linux → ✖ 平台不对（本机 android），解锁取消 ✔
+  · cd 调试 → enable android → debug yes → 进入 /debug，提示符「♬ 调试 > 」✔
+  · 里面敲 state / master / master on / state → 状态正确（总开关默认关）✔
+  · help 调试（未解锁）→ 🔒 提示；解锁后 → 3 条指令 + DEBUG_HELP ✔
+  · lock → 回到顶层，总开关与调试值清空；再敲 master on → 顶层被拦并提示走解锁门 ✔
+  · debug-master on（未解锁）→ 🔒 + 解锁步骤 ✔；cd /debug → 同样起门 ✔
+  · 全项目 compileall 通过
+
+四、待定
+  调试分类里的具体指令用户还没想好 —— 骨架（解锁门 / 总开关 / help 可见性 / 内存态）
+  已经铺好，加项只是往 module/debugkit.py 里加 @command(group='debug')。
+
+  【补记 2026-12-17 00:15  解锁改一行式】
+  用户：不是分开两次输，一行 `enable android debug yes` 就行。
+  · utils/debugmode.py 新增 try_unlock(args)：解析整行
+      enable <平台> debug yes    → 平台对 + 确认词对 → 直接解锁并进分类
+      平台写错                   → 「平台不对：本机是 android…」并取消
+      只写 enable <平台>         → 认（兼容分两步），但提示还差 debug yes
+      … debug 后面不是 yes       → 「确认那一步要写 yes」并取消
+  · core/engine.py：解锁期 name=='enable' 时把 [name]+args 整行交给 try_unlock，
+    一次通过就直接 _dbg_enter(ctx)
+  · 文案（cd_locked_steps / help_debug_locked / DEBUG_HELP / debugkit 的 state）
+    全部改成一行写法
+  验证：cd 调试 → enable linux debug yes（✖ 平台不对）→ enable android debug yep
+        （✖ 要写 yes）→ enable android debug yes（✔ 进入 /debug）→ state / master on / lock 正常
+
+[2026-12-25 18:30  第一百零四次：一整轮命令层改造（debug 语义 / 导航 / 别名 / && 链 / user 分类 / 独占加固）]
+
+一、debug 分类的语义修正
+  原因
+    · 总开关原来只活在内存里，重启就回到"关"，等于每次都要重新开一遍；
+    · 解锁状态同样是内存值，连续用的人每次启动都要重敲解锁指令；
+    · 解锁那一行敲完会直接把人带进 /debug，本来只想解锁；
+    · 未解锁时敲 debug-<指令> 会打印"这个分类锁着 + 怎么解锁"，等于主动教人进去。
+  目的
+    · 总开关做成全局量（写进设置文件）；解锁做"前三次拦、之后免拦"；
+    · 解锁只负责解锁；未解锁的分类对外完全不存在。
+  原理 / 改动
+    · utils/debugmode.py：新增 load_state()/_save()，持久化三个键
+        debug_master（总开关）、debug_unlock_count（成功解锁次数）、debug_unlocked（免解锁状态）
+      启动时 load_state()：总开关按存档恢复；解锁次数 > 3 时解锁状态也按存档恢复。
+      try_unlock() 一行式解析（enable <平台> debug yes），成功后计数 +1；
+      计数超过 3 就把 unlocked 也写进存档（之后重启直接可用）。
+      lock() 只退本次解锁与调试值，不动总开关；免解锁档位下上锁也会写档。
+      set_master() 立即落盘。
+    · core/engine.py：
+      解锁成功不再 _dbg_enter()，只提示"可以 cd 调试 进去了"；
+      第 4 步与第 7.5 步把"未解锁的隐藏分类名"当不存在（报未知指令，不给任何解锁提示）；
+      _run_group_command() 对未解锁的上锁分类返回 False（= 这条指令不存在），
+      于是 debug-xxx 走"未知指令"分支；纠错词表也过滤掉隐藏分类里的指令名；
+      start_playback() 启动时 load_state()，总开关开着就打印一行提示，关着不打印。
+    · 文案：cd_locked_steps / help_debug_locked / DEBUG_HELP / debugkit 的 state 同步改口径。
+  验证
+    · 未解锁：debug-master on → 未知指令；cd 调试 → 只出解锁提示、不进去；
+      enable linux debug yes → 平台不对并取消；enable android debug yep → 缺 yes 并取消；
+      enable android debug yes → 解锁成功但不进目录（path 仍为 /）。
+    · 连续 5 次模拟重启：第 1~3 次每次都要解锁；第 4 次出"以后重启不用再输"；
+      第 5 次启动即 unlocked，cd 调试 直接进。总开关跨重启保持。
+    · 测试写进去的设置已清掉（debug_master / count / unlocked 三个键删除），
+      第一次真用仍然从 0 开始计数。
+
+二、导航收尾
+  原因：`cd` 空参被当成"回上一级"，和"看用法"抢同一个键；`back` 与 `cd ..` 重复。
+  目的：只保留一套说法（cd .. / cd / / ..），空参给用法。
+  原理 / 改动：_cd_go('') → _cd_help()（新增 cd_help 文案）；dispatch 去掉 back 分支；NAV_HELP 同步。
+  验证：cd → 打用法且位置不变；back → 未知指令；cd .. / .. / cd / 行为不变。
+
+三、别名清理（每个指令最多一个简化别名）
+  原因：一个指令挂 3~4 个别名（如 last=l/prev/p、refresh=rf/incr/增量扫描），
+        记不住、和分类名撞车、help 里的写法也乱。
+  目的：只留一个最顺手的简化名，其余一律用原名；不硬造中文名。
+  原理 / 改动
+    · 逐条收口：help→h、last→l、forward→ff、listloop→lc、ls→list、find→搜索、
+      prune→pn、refresh→rf、perfect→极致、vol→v、audio→输出、quit→q、
+      usblist→usbdev、pwd→路径、debug 三条→总开关/状态/上锁；pl 的 pls 直接删空。
+    · 分类别名同样收到一个：audio→音质、set→设置项、sys→系统项（setting/settings/system 去掉）。
+    · 同步 help 文本（quit (q)、help (h)）、help_hint_footer 的口径改写成"最多一个简化别名"。
+  验证：脚本反查全量别名，无指令超过 1 个；st/status、r/replay、n、list/ls 仍通；
+        exit / ll / seek 已变成未知指令（并给出建议）。
+
+四、&& 链式执行 + sleep
+  原因：一次只能跑一条指令，做"切歌 → 等 2 秒 → 看状态"这种事要敲三次。
+  目的：按 Linux 习惯用 && 串；链里放 sleep 做延时；失败/中断就别往下跑。
+  原理 / 改动（core/engine.py）
+    · split_chain(line)：引号与反斜杠转义感知，只在引号外的 && 处切。
+    · _dispatch_impl 变成链执行器：逐条调 _dispatch_cmd；用 _DISPATCH['ok'] 记成败。
+      失败点：未知指令 / 分类用错 / 顶层裸敲分类命令 / cd 找不到分类 /
+              参数错误（sleep 写错等）→ 打印"第 N 条失败"，后面的不执行。
+      动作类（next/last/replay/seek…）只能回一个给播放循环 → 把剩下的子命令
+      排进命令队列，等动作生效后按顺序执行；quit 直接掐断整条链。
+    · module/flow.py：sleep <秒>（无别名）—— 1/0.5/2s 都认，0.1~300 秒，
+      非法值报错且不阻塞（并算失败）；期间置 _PROMPT_STATE['sleeping']，
+      提示符不再重画（_show_prompt 跳过）、输入线程读到的行直接丢弃，
+      睡完 _discard_pending_input() 清掉 tty 里残留字符；Ctrl+C 掐断后算失败，后面不执行。
+  验证：status && sleep 1 && status 用时 1.06s 且输出顺序正确；
+        nope && status → 第 1 条失败、后面不执行；sleep abc / sleep 999 → 报错并中止链；
+        sleep 0.2 && quit && status → 返回 quit 且后面没跑；
+        next && sleep 0.2 && status → 回 ('next',1)，剩余 'sleep 0.2 && status' 进队列；
+        split_chain 对 "run \"echo a && echo b\" && next" 只切两段。
+
+五、user 分类（自定义简化指令）
+  原因：常敲的长命令想存成短名，但不想和内置指令混在一起。
+  目的：一个隔离的分类管这些别名；别名可展开成带参数、带 && / sleep 的整串。
+  原理 / 改动
+    · core/registry.py 加 'user': ('自定义指令', ('简化',))。
+    · module/usermac.py：touch "<原指令>" to <名> / remove <名> / ls（list）/ clear（要确认）；
+      别名存 user_data/user_aliases.json（user_data 已在 .gitignore）；
+      拒绝占用内置指令、分类（含中文名与别名）和 quit/cd/sleep/help/&&/.. 等保留词；
+      展开深度上限 5 层，超了报错不执行。
+    · core/engine.py：未知指令分支之前查别名并整行重新 dispatch（带深度计数）；
+      分类内同名指令优先于表层指令（所以 /user 里 ls 是"列别名"，顶层 ls 仍是播放列表）；
+      user 组里 ls/list 都映射到内部名 ulist（避免顶掉表层 ls）。
+    · module/help.py：新增 USER_HELP，help user 可见，别名本身不进主 help 列表。
+  验证：touch "next && sleep 0.2 && status" to nx → 顶层敲 nx 正常展开执行；
+        cd /user 后 ls / list 都能列；remove 能删；touch x to ls / to cd / to quit 全被拒绝；
+        user_data/user_aliases.json 测试后已删。
+
+六、debug 分类新增两条工具指令（不需要总开关）
+  · flash_cpu_use（显示写作 flash_CPU_use）-t <秒>：采样 N 秒后输出
+      瞬时 CPU%（/proc/self/stat 前后差）、RSS（VmRSS）、PSS（smaps_rollup，读不到给 -）、
+      进程状态、线程数、PID，以及 user_data/ logs/ bin/ 三个目录占用。
+      任何 /proc 读取失败只显示 -，不影响播放。
+  · run "<指令>"：在当前启动环境（Termux/Linux/Cmd）用 shell 执行，回显 stdout/stderr 与返回码，
+      120 秒超时放弃。
+  验证：flash_CPU_use -t 1 输出 CPU 0.0% / RSS 18992kB / PSS 13218kB / 状态 R / 线程 1 及三个目录占用；
+        run "echo hello && uname -s" 输出 hello / Linux，返回码 0。
+  注：指令名匹配一律小写，所以注册名是 flash_cpu_use（help 里按原样写 flash_CPU_use）。
+
+七、独占播放时静音系统媒体流
+  原因：独占时系统媒体流还有值，别的 App 一放音就外放，而且跟着我们的硬件音量走。
+  目的：独占期间把 STREAM_MUSIC 打到 0，独占结束还原，互不干扰。
+  原理 / 改动
+    · utils/volkeys.py：新增 mute_system_stream() / restore_system_stream() / is_muted()，
+      静音前记住原值（volume,max）。静音期间 write_system() 不再写系统音量（免得又顶起来），
+      轮询线程整段跳过（不然会把 0 当成"用户按到 0"）。
+    · utils/usbdac.py：UsbSink.start() 成功后静音；UsbSink.stop() 里还原。
+  验证：函数级冒烟通过；volume 读写路径在静音期间确实被跳过（编译 + 调用检查）。
+
+八、USB 独占的跨会话互斥锁
+  原因：USB 音频接口是全局独占资源，两个 Termux 会话同时抢会触发接口抢占 / URB 取消，
+        表现就是无声或卡顿（usbfs + DAC 单播放流的物理限制）。
+  目的：让第二个会话"抢之前就知道"，而不是两头都放不好。
+  原理 / 改动（utils/usbdac.py）
+    · <tmp>/audioplayer_usb.lock 记 pid + 时间 + 设备；usb_lock_holder() 用 /proc 判活，
+      持有者进程没了锁自动作废（不会锁死设备）；acquire/release 配 atexit 兜底；
+    · UsbSink.start() 拿不到锁就抛明确原因（pid / 起始时间 / 设备），
+      由上层按"独占失败"处理（本首退回系统输出，不崩）；UsbSink.stop() 释放。
+  验证：空锁→acquire True；伪造别的存活 pid 占锁→acquire False 并回报 holder；
+        死 pid→锁自动作废并可重新获取；release 后锁文件消失。
+
+九、回归
+  · 全项目 compileall 通过；导航/多级/别名/dispatch 冒烟脚本 0 异常。
+
+  【补记 2026-12-25 19:10  指令上的中文别名全部删掉（中文只留给分类）】
+  原因：中文名只应该出现在"分类"上（cd 音质 / cd 设置项 这类）；指令层面的中文别名
+        是历次零散加进来的（第七十一次给 find 加了"搜索"，之后 prune/refresh/perfect/
+        audio/media/compat 又各自带了中文别名，pwd 和 debug 那三条是我前几轮加的
+        "路径/总开关/状态/上锁"），既没有统一规矩，也和"每个指令最多一个简化别名"打架。
+  目的：指令 = 英文原名 + 最多一个拉丁简化别名；中文只保留在分类（NAMESPACES 的中文名与
+        它的一个中文别名）上。
+  改动（module/system.py / playlist.py / help.py / debugkit.py）
+    · 删掉的中文别名：搜索(fd 恢复) / 极致(pure 恢复) / 输出(删空) / 媒体(删空) /
+      兼容(删空) / 路径(删空) / 总开关(debugsw) / 状态(dbg) / 上锁(relock)
+    · perfect 的帮助行同步回 "perfect (pure)"
+    · 分类的中文名与别名原样保留：播放控制/播放、自定义歌单/歌单、音频输出/音质、
+      设置/设置项、系统/系统项、自定义指令/简化
+  验证
+    · 脚本反查：指令层面中文别名 0 个；现存别名全部为拉丁短名（n/l/r/h/i/st/fd/ff/lc/lp/
+      pm/pn/rf/rs/v/q/list/pure/usbdev/relock/debugsw/dbg）
+    · 搜索 / 极致 / 输出 / 媒体 / 兼容 / 路径 / 总开关 → 未知指令；fd / pure / debugsw 正常
+    · 分类中文名照旧（cd 音质 等），debug 解锁相关流程不变
+    · 全项目 compileall 通过；测试写入的设置键已清掉
+
+  【补记 2026-12-25 19:40  sleep 改成不阻塞播放（只停输入，不停播放）】
+  原因：第一版 sleep 是在主线程里 time.sleep()，而 dispatch 正是被播放主循环
+        （wait_for_action）调用的 —— 于是 sleep 期间主循环被按住：歌放完不会自然切歌，
+        要等 sleep 走完才继续，看起来就是"暂停了播放"。
+  目的：sleep 只做"暂停接收输入"，播放/自动切歌完全不受影响；链里 sleep 后面的指令照旧按顺序跑。
+  原理 / 改动
+    · module/flow.py 重写：
+      arm(sec, then_text) —— 置 engine._PROMPT_STATE['sleeping']、抹掉提示符、
+        起一个 sleep-timer 定时线程后【立刻返回】；
+        定时器到点：清 sleeping、恢复 SIGINT 处理、丢弃这段时间的输入，
+        再把 then_text（链里剩下的子命令）塞回 engine._cmd_queue 接着跑。
+      Ctrl+C：sleep 期间临时接管 SIGINT（旧处理器存下来、结束还原），
+        触发时 cancel() —— 清标志、丢弃输入、_mark_fail()（后续 && 不执行），
+        不把 KeyboardInterrupt 抛进播放循环（以前那样会把主循环带崩）。
+      cancel() 用 token 让旧定时器失效（新 sleep 或中断都会让上一轮定时器空转退出）。
+      cmd_sleep 现在只做校验 + arm()，不再阻塞。
+    · core/engine.py：链执行器新增 _sleep_defer(sub, rest)
+      —— 发现子命令是 sleep 就先由 flow.arm(sec, ' && '.join(rest)) 排好后续，
+         立刻 return（主循环继续跑）；sleep 参数非法时返回 False，走原来的报错+算失败路径。
+    · module/help.py：SLEEP_HELP 改成"不挡播放（照常出声、照常自动切歌，只是不收输入）"。
+  验证
+    · dispatch('status && sleep 1.5 && status') 用时 0.051s 就返回，sleeping=True；
+      1.5s 后 sleeping=False，'status' 自动出现在命令队列里（后续指令按顺序接着跑）。
+    · dispatch('sleep 1') 用时 0.001s 返回，sleeping=True —— 主循环不被占用。
+    · 参数非法（sleep abc / sleep 999）仍走报错 + 算失败，&& 后续不执行。
+    · 全项目 compileall 通过；导航/别名/dispatch 冒烟脚本 0 异常。

@@ -1,0 +1,192 @@
+USB DAC 能力对比 + 植入 audioplayer 的准备
+==========================================
+数据来源：
+  AB13X   /sdcard/下载/audioplayer/模拟输出.json      (dacdesc --detach --try-rates)
+  CX31993 ~/downloads/dac/模拟输出.json               (同上)
+  手机内置 /vendor/etc/audio_policy_configuration.xml + audio_configs.xml + getprop
+
+一、两颗 DAC 的硬指标
+------------------------------------------------------------------
+                     CX31993+MAX97220         AB13X USB Audio
+  VID:PID            06cb:1594                0020:0b21
+  厂商/产品          Synaptics                Generic
+  USB 音频类         UAC2                     UAC1
+  配置描述符长度     422 B                    239 B
+  最大电流           320 mA                   256 mA
+  接口               if0 AC / if1 AS播放 /     if0 AC / if1 AS播放 /
+                     if2 AS录音 / if3 HID      if2 AS录音 / if3 MIDI(0x02,0x82)
+  声道               2                        2
+  位深               16 / 24 / 32             16
+  alt 数             3（alt1/2/3）            1（alt1）
+  端点与包长         0x01: 192 / 288 / 384     0x03: 384（1ms 帧）
+  速率声明           时钟源 GET_RANGE 8 档     格式描述符离散 1 档
+                     8k 16k 32k 44.1k 48k      48k
+                     96k 192k 384k
+  端点承载上限       384 kHz（48 帧/微帧）     96 kHz（全速 1ms：384B÷4B）
+  时钟源             ID9、ID10 均可编程       无（UAC1 本来就没有）
+  音量               Feature Unit 2 支持      Feature Unit 2 仅 mute，无音量
+                       -> volume_mode 应 hw     -> volume_mode 必须 sw ✔项目已是 sw
+  实测听感（1kHz）   8 档全部正常              48k 正常
+                     88.2k 撕裂（未验证档）     （88.2k/176.4k 属未声明，不适用）
+                     176.4k / 352.8k 无声
+  可用组合           8 速率 × 3 位深 = 24      1 速率 × 1 位深 = 1
+
+  注：AB13X 的 JSON 生成时还沿用旧的“按 bcdUSB 猜高速”逻辑，
+      所以文件里 endpoint_ceiling=768000 是错的；现在工具已改成
+      “UAC1 一律按全速(1000 包/s)” -> 真实上限应为 96000 Hz。
+
+二、手机自身（不走独占）的能力上限
+------------------------------------------------------------------
+  内置 PCM 输出（audio_policy 的 mixPort）
+    primary output : 48000 Hz / 16-bit / 立体声      ← 系统默认出口，就是这一条
+    deep_buffer    : 44100 / 48000 Hz / 24-bit packed
+    raw            : 48000 Hz / 16-bit
+    compressed_offload: MP3 到 48k、AAC 到 96k（压缩直通，不是 PCM 直通）
+    hifi_playback  : 空；且 audio_configs.xml 里 hifi_audio_enabled=false，
+                     persist.vivo.phone.hifi=No_hifi  → 这台机没有 hi-res 通路
+  蓝牙 A2DP：16-bit / 44.1k~96k（LDAC/aptX/AAC/SBC 编码直通）
+  硬件解码器：FLAC / Vorbis / Opus / AAC / MP3（无 ALAC、无 APE、无 DSD 原生解码；
+              这些要靠 mpv 软解，软解能力不受 HAL 限制）
+
+  结论：
+    内部 DAC 的 PCM 上限 = 48 kHz / 16-bit（24-bit 只在 deep_buffer 44.1/48k 出现）。
+    CX31993 的 88.2k 以上全部超出手机内部通路 → 只有走 usb 独占才能真出高采样率；
+    AB13X 只有 48k/16-bit，正好等于手机内部上限 → 独占的收益只剩“省掉 HAL 一次重采样”。
+
+三、两处会直接影响听感的坑（都已实测到）
+------------------------------------------------------------------
+  1) 1ms 发包 vs 微帧发包
+     usbsink 用 --denom 1000（每 1ms 一包）时，一个包能塞的字节数被端点包长卡死：
+       CX31993 alt2(24bit) mps=288 -> 288/(3*2)=48 帧/ms -> 最高 48 kHz
+     所以 >48k 必须切微帧：USBSINK_DENOM=8000（每 125us 一包）。
+     我第一次用 1ms 发 88.2k 就报「提交 URB 失败: Message too long」。
+     -> 项目里 usb_micro / usb_micro_hz 这两个设置正是干这个的，
+        植入时要保证“速率 > 48k 时自动升到微帧档”。
+  2) USB_ONLY_RATES 里写死了 06cb:1594 -> [44100]
+     usbdac.py:1747 那段注释说“1ms 粒度下只认 44.1k（微帧档不受限）”。
+     实测：微帧档下 8 档全部正常（含 48k）；1ms 档下 44.1k 与 48k 都能塞进包长。
+     所以这条硬编码要么删掉，要么改成“仅在 1ms 档生效”。
+
+四、植入 audioplayer 的准备（按优先级）
+------------------------------------------------------------------
+  [已就绪] user_data/dac_caps.json —— 两颗设备的真实能力缓存，形如
+      "devices": {
+        "06cb:1594": {"name": "...", "caps": {"uac2": true, "ac_iface": 0,
+             "as_iface": 1, "ep_out": 1, "clock_id": 9, "unit_id": 2,
+             "has_volume": true, "capture_iface": 2,
+             "alts": [{"alt":1,"bytes":2,"bits":16,"mps":192,"interval":1}, ...],
+             "rates": [8000,16000,32000,44100,48000,96000,192000,384000],
+             "bit_depths": [16,24,32], "rate_source": "时钟源 GET_RANGE（最准）",
+             "not_verified": [24000, 88200, 176400]},
+             "settings": {"usb_known_rates": [...]}},
+        "0020:0b21": {..., "rates": [48000], "bit_depths": [16]}
+      }
+    生成方式（设备插着时一条命令）：~/downloads/dac/dac_caps.py --profile --detach -o ...
+
+  1. utils/usbdac.device_caps() 已经有三级优先级：
+       profile['rates'] -> 描述符上限 -> 已知成功过的 rates
+     只要把 dac_caps.json 里的 caps.rates 合并进 profile（dac_profiles.json
+     的 caps 里加 "rates": [...]），它就会走 "clock-range" 分支，
+     不用改 device_caps() 的代码。当前 dac_profiles.json 里两颗设备都没有
+     caps.rates，所以 CX31993 现在实际只被当成 44.1k/48k 设备。
+  2. UAC1（AB13X）缺一个速率发现步骤。
+     UAC1 没有时钟源实体，速率在「端点控制」里：
+       bmRequestType=0xA2, bRequest=0x82 GET_MIN / 0x83 GET_MAX / 0x84 GET_RES,
+       wValue=0x0100, wIndex=端点地址, 3 字节小端。
+     这段已经加到 dacdesc.query_uac1_ranges()（并进了 --selftest），
+     usbdac 侧可直接抄这个请求格式；拿到的 min..max/res 展开成速率表。
+     （AB13X 这次没实测到，因为生成 JSON 时设备已拔掉 —— 插上后再跑一次即可。）
+  3. USB_ONLY_RATES['06cb:1594'] = [44100] 建议去掉或加条件，
+     否则 device_only_rates() 会把真实 8 档压成 1 档。
+  4. 独占模式参数按设备分档（caps 里都有，可直接用）：
+       CX31993：3 个 alt，微帧档，速率上限 384000，hw 音量（unit 2）
+       AB13X  ：1 个 alt（16bit），1ms 档，速率 48000，软件音量
+  5. 高端速率保护：只把 GET_RANGE/端点区间“声明过的”速率放进白名单，
+     SET_CUR 试探成功的不算（实测 88200 会撕裂）。
+
+五、复现命令
+------------------------------------------------------------------
+  ~/downloads/dac/dac_caps.py --profile --from X.json      从已有 JSON 生成 profile 片段
+  ~/downloads/dac/dac_caps.py --detach --profile -o ...    现场读设备并生成
+  ~/downloads/dac/dac_tone.sh 48000 / 88200 / 96000 ...    听感验证某档
+  ~/downloads/dac/dacdesc.py --selftest                    13 项离线自检
+
+六、手机自身能力（完整，来自 /vendor/etc/audio_io_policy.conf，Poweramp 那张图读的同一份）
+------------------------------------------------------------------
+  机型 vivo V2020CA（lito / 骁龙，Android 10 / sdk 29）
+  PCM 直出上限：384000 Hz / 32-bit
+    直出采样率 44100 48000 88200 96000 176400 192000 352800 384000
+    直出位深   16 / 24 / 32（PCM_16_BIT、PCM_24_BIT_PACKED、PCM_8_24_BIT、PCM_32_BIT）
+  输出档位
+    default              deep_buffer  16bit 48000
+    fast                 primary|fast 16/32bit 48000 (bit_width 24)
+    proaudio             fast|raw     16bit 48000
+    voip_rx              direct|voip  16bit 8000/16000/32000/48000
+    direct_pcm_16        direct       16bit 路径 44.1k~192k（格式 16/24P/8_24/32）
+    direct_pcm_24        direct       24bit 路径 44.1k~384k（24P/8_24/32）  ← 图里那条
+    direct_pcm_32        direct       32bit 路径 44.1k~384k
+    compress_passthrough DTS/DTS_HD/DSD 32000~352800
+    compress_offload_16  MP3/AAC*/FLAC/ALAC/APE/WMA/WMA_PRO/VORBIS 44.1k~192k 16bit
+    compress_offload_24  同上（24bit）44.1k~192k
+  录音输入：primary 16bit/48k；record_24bit 24bit 44.1k~192k；record_32bit 32bit/FLOAT 44.1k~192k
+  解码器：FLAC/AAC/MP3/Opus/Vorbis/GSM/PCM/RAW + vivo 专有 ALAC/APE/DSD/WMA/RA/MPEG-H(mhas)
+  hifi 开关：ro.config.hifi_config_state=0、hifi_audio_enabled=false、persist.vivo.phone.hifi=No_hifi
+     → 平台的 hi-res 通路没开，但 direct_pcm_24/32 档位照样在（Poweramp 就是用它）
+
+  重要修正：audio_policy_configuration.xml 里 primary=48000/16bit 只是「混音后默认出口」，
+  不是整机上限。整机 PCM 直出上限看 audio_io_policy.conf → 384k / 32bit。
+  但这套 direct 档位属于平台 HAL（内置 DAC/耳机/蓝牙），USB 声卡走的是独立的 usb HAL 模块，
+  速率由 UAC 描述符 + USB HAL 决定 —— 所以 Termux 里 mpv→aaudio 默认出去还是 48k/16bit。
+
+七、三方对照结论（对 audioplayer 的意义）
+------------------------------------------------------------------
+  手机直出 384k/32bit ⊇ CX31993 的 8 档 × 3 位深 ⊇ AB13X 的 48k/16bit
+  1) 手机能力不是瓶颈：硬件/平台能到 384k/32bit，CX31993 的 8 档都在能力内。
+  2) 瓶颈在「走哪条路」：mpv 默认 aaudio/混音出口 = 48k/16bit；
+     要高采样率必须 usb 独占（usbsink）或者走 DIRECT/RAW 直出通路。
+  3) AB13X 只有 48k/16bit，跟混音出口一致 → 独占收益 = 省一次 HAL 重采样。
+  4) 独占参数按设备分档时，手机侧能力不用再查：384k/32bit 足够兜住这两颗 DAC。
+
+八、相关文件
+------------------------------------------------------------------
+  tools/phone_caps.py            手机能力解析（--json / -o，读 3 个系统配置文件 + getprop）
+  ~/downloads/dac/手机能力.json   本次结果
+  tools/dac_caps.py              DAC 能力（--profile 输出可并入 dac_profiles.json 的片段）
+  user_data/dac_caps.json        两颗 DAC 的能力缓存
+
+九、本轮已落地（2026-12-14）
+------------------------------------------------------------------
+  usb rate      菜单从 3 档改成全档位（8k~384k 共 17 档）+ rate（跟随源），
+                每个档位按本机 DAC 能力打 ✔/✘；支持 48000 / 96k / 编号 三种写法
+  usb on [参数]  usb on = force + 采样率跟随源（默认不做限制）
+                usb on 48000 / 96k 顺手锁采样率；usb on auto/rate 跟随源；
+                usb on safe 不抢内核驱动
+  优先级         用户指定(usb rate / usb bits) > DAC 实测能力 > 极致完美输出
+                选了能力外的采样率/位深：先警告 + 回车确认，回车才切换
+  就近重采样     pick_rate() 改成「绝对差最小，并列取低」
+                例：设备只有 48000，源 44100 -> 48000（升频）
+                    设备 48000/96000，源 88200 -> 96000
+  perfect        处理链路照旧顶到 32bit，输出那一档按 DAC 能力兑现
+                （16bit 源 + 只吃 16bit 的设备 = 16 → 32 → 16，并打一条说明）
+  DAC 能力来源   device_caps() 只认 profile['rates']（= user_data/dac_caps.json 的实测值）
+                其次是描述符推的上限；不再用「播放成功过的档位」当能力
+  删掉的逻辑     core/player.py 里 usbdac.mark_rate_ok(rate) 的调用已删除
+                （用户硬切不支持的档位也会被记成能力，dac_profiles 里那串 44100/48000 就是这么来的）
+                函数本身保留但标了"已停用"；device_caps() 里用 usb_known_rates 补能力的
+                分支也去掉了
+  USB_ONLY_RATES 里写死的 '06cb:1594': [44100] 清空（实测那台 8 档都能跑，1ms 档 44.1k/48k 也塞得下）
+  数据落盘       usb_devices.json  profiles[vid:pid] 多了 rates / bit_depths /
+                 rate_source / rates_source（整体结构不变）
+                 dac_profiles.json caps 里同步一份；usb_known_rates 被纠正成实测值
+                 （CX31993：8 档；AB13X：48000）
+                 由 usbdac.sync_caps_to_profiles() 幂等同步（每进程一次，读 user_data/dac_caps.json）
+
+  新增/改动文件
+    utils/usbdac.py        pick_rate 就近；load_caps_cache/_with_caps/sync_caps_to_profiles；
+                           device_caps 去 known_rates 分支；RATE_MENU；choose_format 提示；
+                           get_profile -> _with_caps(_get_profile_raw())
+    core/player.py         删掉 mark_rate_ok 调用
+    module/system.py       usb rate 全档位菜单 + 确认；usb on 参数；usb bits 确认；
+                           _confirm/_parse_rate/_rate_known_ok 三个小工具
+    module/help.py         USB_HELP 里 usb on / usb rate / usb bits 的说明
+    user_data/usb_devices.json / dac_profiles.json  存进实测能力

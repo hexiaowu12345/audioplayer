@@ -23,8 +23,8 @@ DAY = 86400
 DEFAULT_KEEP_DAYS = 3
 
 KEEP_WORDS = (
-    '[error]', '错误', '失败', '异常', '恢复', '自愈', '警告', '[安全]',
-    '[占用]', '[收尾]', '[看门狗]', 'traceback', 'error', '断开', '超时',
+    '[ 错误 ]', '错误', '失败', '异常', '恢复', '自愈', '警告', '[ 安全 ]',
+    '[ 占用 ]', '[ 结束 ]', '[ 看门狗 ]', 'traceback', 'error', '断开', '超时',
     'timeout', 'refused', 'busy', 'no such device',
 )
 
@@ -200,7 +200,7 @@ def archive_file(path, cutoff_day, now=None):
             need_hdr = not os.path.exists(dpath) or os.path.getsize(dpath) == 0
             with open(dpath, 'a', encoding='utf-8') as f:
                 if need_hdr:
-                    f.write('# 日志摘要 %s（logarch 生成：只保留事件，心跳已丢弃）\n'
+                    f.write('# 日志摘要 %s（logarch 生成：只保留事件，正常日志已丢弃）\n'
                             % datetime.date.fromtimestamp(day * DAY).strftime('%Y-%m-%d'))
                 f.write('## 来源 %s：归档 %d 行，丢弃正常内容 %d 行\n'
                         % (base, sum(r[2] for r in rows) + dropped, dropped))
@@ -232,7 +232,7 @@ def archive_once(now=None, days=None, force=False):
     today = int(now // DAY)
     state = _read_state()
     if not force and int(state.get('last_run_day') or 0) >= today:
-        return False, '今天已经整理过了', []
+        return False, '今天已经整理过了喵', []
     days = keep_days() if days is None else int(days)
     cutoff_day = today - days
     details = []

@@ -9,7 +9,14 @@
 
 import os
 import sys
+import unicodedata
 
+def _dw(s):
+    return sum(2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1 for ch in str(s))
+
+def _pad(s, width):
+    s = str(s)
+    return s + ' ' * max(0, width - _dw(s))
 
 def _line(name, status, note=''):
     return (name, status, note)
@@ -29,8 +36,26 @@ def platform_matrix():
     rows.append(_line('独占输出可用', 'OK' if okb else 'WARN', whyb if not okb else '可用'))
 
     ok, why = u.usb_supported()
-    rows.append(_line('usbfs 独占（Android）', 'OK' if ok else 'NO',
-                      '可用' if ok else why))
+    _desk = not u.is_termux()
+    rows.append(_line('usbfs 直连（Android 专有）', 'OK' if ok else 'NO',
+                      '可用' if ok else (why + ('（桌面环境正常现象，独占走 mpv 后端）'
+                                                if _desk else ''))))
+    # 独占到底有没有设备可用：Windows 上 usb on 说"找不到 DAC"，根子就在这里
+    # （mpv --audio-device=help 的输出以前用本地代码页解码，中文设备名直接
+    #   UnicodeDecodeError → 被吞掉 → 看起来像没有设备）。
+    try:
+        _bk = x.detect_backend()
+        if _bk == 'termux':
+            rows.append(_line('独占输出设备', 'OK', '不适用（Termux 直连；USB 设备看 usblist）'))
+        else:
+            _devs = x.list_mpv_devices()
+            _cur = (x.get_config() or {}).get('device') or ''
+            rows.append(_line('独占输出设备', 'OK' if _devs else ('WARN' if okb else 'NO'),
+                              ('%d 个，当前: %s' % (len(_devs), _cur or '默认设备'))
+                              if _devs else
+                              '没枚举到（usb on 会回落默认设备；先 usb probe 看原因）'))
+    except Exception as exc:
+        rows.append(_line('独占输出设备', 'WARN', repr(exc)))
     okh, whyh = x.hw_volume_supported()
     rows.append(_line('硬件音量', 'OK' if okh else 'WARN', whyh))
 
@@ -50,7 +75,7 @@ def platform_matrix():
 
     try:
         import mutagen  # noqa: F401
-        rows.append(_line('mutagen', 'OK', '已安装（扫描提速 10 倍）'))
+        rows.append(_line('mutagen', 'OK', '已安装（扫描提速提升）'))
     except Exception:
         rows.append(_line('mutagen', 'WARN', '未安装，扫描回退 ffprobe'))
 
@@ -75,7 +100,7 @@ def platform_matrix():
 
     # 控制台编码（Windows GBK 下打印 emoji 会炸，启动时会切成 UTF-8）
     try:
-        enc = getattr(sys.stdout, 'encoding', '') or '?'
+        enc = getattr(sys.stdout, 'encoding', '') or '？'
         rows.append(_line('控制台编码', 'OK', enc
                           + ('（Windows 已切成 utf-8）' if sys.platform == 'win32' else '')))
     except Exception:
@@ -175,23 +200,55 @@ def simulate():
         results.append(('无拓扑缓存', 'NO', repr(exc)))
     return results
 
-
+"""
 def report(verbose=True):
     rows = platform_matrix()
     sims = simulate()
 
     print()
     print('=' * 62)
-    print('🧩 跨平台兼容自检（Windows / Linux / Termux）')
+    print('[ 检测 ] 跨平台兼容自检（Windows / Linux / Termux）')
     print('=' * 62)
     for name, status, note in rows:
-        flag = {'OK': '✔', 'WARN': '△', 'NO': '✘'}.get(status, '·')
-        print(f'  {flag} {name:<22} {note}')
+        flag = {'OK': '[ 通过 ]', 'WARN': '[ 注意 ]', 'NO': '[ 失败 ]'}.get(status, '·')
+        print(f'  {flag} {name} {note}')
     print('-' * 62)
     print('  降级模拟：')
     for name, status, note in sims:
-        flag = {'OK': '✔', 'NO': '✘'}.get(status, '·')
-        print(f'  {flag} {name:<22} {note}')
+        flag = {'OK': '[ 成功 ]', 'NO': '[ 失败 ]'}.get(status, '·')
+        print(f'  {flag}    {name} {note}')
+    bad = [r for r in rows + sims if r[1] == 'NO']
+    print('-' * 62)
+    if bad:
+        print(f'  结论：有 {len(bad)} 项不满足，其余功能正常')
+    else:
+        print('  结论：三平台可以共存 —— 主体功能一致，独占输出三端都有（机制不同）')
+    print('=' * 62)
+    print()
+    return 0 if not bad else 1
+"""
+def report(verbose=True):
+    rows = platform_matrix()
+    sims = simulate()
+
+    flag_map = {'OK': '[ 通过 ]', 'WARN': '[ 注意 ]', 'NO': '[ 失败 ]'}
+    # 中文标签都是 [ XX ]，正好 8 列
+    flag_w = 8
+    names = [r[0] for r in rows] + [s[0] for s in sims]
+    name_w = max((_dw(n) for n in names), default=0)
+
+    print()
+    print('=' * 62)
+    print('[ 检测 ] 跨平台兼容自检 (Windows / Linux / Termux)')
+    print('=' * 62)
+    for name, status, note in rows:
+        flag = flag_map.get(status, '[ 跳过 ]')
+        print(f'  {_pad(flag, flag_w)}  {_pad(name, name_w)}  {note}')
+    print('-' * 62)
+    print(' 降级模拟：')
+    for name, status, note in sims:
+        flag = {'OK': '[ 通过 ]', 'NO': '[ 失败 ]'}.get(status, '·')
+        print(f'  {flag}    {name} {note}')
     bad = [r for r in rows + sims if r[1] == 'NO']
     print('-' * 62)
     if bad:

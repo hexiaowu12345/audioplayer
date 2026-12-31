@@ -116,9 +116,9 @@ static void claim_aux_ifaces(void)
     int ifno = g_ac_iface;
     if (ioctl(g_fd, USBDEVFS_CLAIMINTERFACE, &ifno) == 0) {
         g_extra_claimed[g_nextra++] = ifno;
-        fprintf(stderr, "[信息] 控制接口 %d 也已接管（采样率/音量控制需要）\n", ifno);
+        fprintf(stderr, "[ 信息 ] 控制接口 %d 也已接管（采样率/音量控制需要）\n", ifno);
     } else {
-        fprintf(stderr, "[警告] 控制接口 %d 接管失败: %s（采样率可能改不动）\n",
+        fprintf(stderr, "[ 警告 ] 控制接口 %d 接管失败: %s（采样率可能改不动）\n",
                 ifno, strerror(errno));
     }
     /* 录音接口也顺手接管：内核按 wIndex 低字节校验接口号，
@@ -152,9 +152,9 @@ static int claim_iface(void)
     if (err != EBUSY) return -err;
 
     if (!g_force) {
-        fprintf(stderr, "[安全] 接口 %d 正被内核驱动(snd-usb-audio)占用。\n", g_iface);
-        fprintf(stderr, "[安全] 直接抢占有可能让系统音频卡死（要拔插+重启才能恢复），\n");
-        fprintf(stderr, "[安全] 已停止，未对设备做任何修改。要冒险请用: set-usb on force\n");
+        fprintf(stderr, "[ 安全 ] 接口 %d 正被内核驱动(snd-usb-audio)占用。\n", g_iface);
+        fprintf(stderr, "[ 安全 ] 直接抢占有可能让系统音频卡死（要拔插+重启才能恢复），\n");
+        fprintf(stderr, "[ 安全 ] 已停止，未对设备做任何修改。要冒险请用: set-usb on force\n");
         return 1;
     }
 
@@ -170,7 +170,7 @@ static int claim_iface(void)
         snprintf((char *)dc.driver, sizeof dc.driver, "snd-usb-audio");
         if (ioctl(g_fd, USBDEVFS_DISCONNECT_CLAIM, &dc) == 0) {
             g_disconnected_list[g_ndisc++] = ifno;
-            fprintf(stderr, "[警告] 已断开内核驱动与接口 %d 的绑定\n", ifno);
+            fprintf(stderr, "[ 警告 ] 已断开内核驱动与接口 %d 的绑定\n", ifno);
         } else {
             /* 老内核没有 DISCONNECT_CLAIM：退回 DISCONNECT */
             if (ioctl(g_fd, USBDEVFS_DISCONNECT, &ifno) == 0)
@@ -183,10 +183,10 @@ static int claim_iface(void)
         if (ioctl(g_fd, USBDEVFS_CLAIMINTERFACE, &g_iface) == 0) {
             g_claimed = 1;
             claim_aux_ifaces();
-            fprintf(stderr, "[信息] 接口本来就空闲，直接接管成功\n");
+            fprintf(stderr, "[ 信息 ] 接口本来就空闲，直接接管成功\n");
             return 0;
         }
-        fprintf(stderr, "[安全] 接管不到接口（%s），放弃（未做修改）\n", strerror(errno));
+        fprintf(stderr, "[ 提示 ] 接管不到接口（%s），放弃（未做修改）\n", strerror(errno));
         return 1;
     }
     /* 断开后重新 claim 我们真正要用的那个。
@@ -217,7 +217,7 @@ static void release_iface(void)
         set_alt(0);
         ioctl(g_fd, USBDEVFS_RELEASEINTERFACE, &g_iface);
         g_claimed = 0;
-        fprintf(stderr, "[收尾] 接口 %d 已归还\n", g_iface);
+        fprintf(stderr, "[ 收尾 ] 接口 %d 已归还\n", g_iface);
     }
     for (int i = g_nextra - 1; i >= 0; i--) {
         int ifno = g_extra_claimed[i];
@@ -243,9 +243,9 @@ static void release_iface(void)
         usleep(300000);
         if (iface_has_driver(ifno)) {
             okbind++;
-            fprintf(stderr, "[收尾] 内核驱动已重新绑定接口 %d\n", ifno);
+            fprintf(stderr, "[ 收尾 ] 内核驱动已重新绑定接口 %d\n", ifno);
         } else {
-            fprintf(stderr, "[收尾] 接口 %d 重新绑定失败(%s)\n",
+            fprintf(stderr, "[ 收尾 ] 接口 %d 重新绑定失败(%s)\n",
                     ifno, r < 0 ? strerror(-r) : "驱动没接住");
         }
     }
@@ -253,18 +253,18 @@ static void release_iface(void)
     /* 还有接口没驱动 -> 用 RESET 让整块设备重新枚举（不需要 root）。
        这是实测唯一能把 snd-usb-audio 救回来的手段。 */
     if (okbind < on || (g_iface >= 0 && !iface_has_driver(g_iface))) {
-        fprintf(stderr, "[收尾] 仍有接口没绑回驱动，发 USBDEVFS_RESET 重新枚举\n");
+        fprintf(stderr, "[ 收尾 ] 仍有接口没绑回驱动，发 USBDEVFS_RESET 重新枚举\n");
         if (ioctl(g_fd, USBDEVFS_RESET, NULL) == 0) {
             usleep(1500000);
             if (g_iface >= 0 && iface_has_driver(g_iface))
-                fprintf(stderr, "[收尾] RESET 后驱动已恢复，系统音频可正常使用\n");
+                fprintf(stderr, "[ 收尾 ] RESET 后驱动已恢复，系统音频可正常使用\n");
             else
-                fprintf(stderr, "[收尾] RESET 后仍无驱动，只能拔插一次小尾巴\n");
+                fprintf(stderr, "[ 收尾 ] RESET 后仍无驱动，只能拔插一次小尾巴\n");
         } else {
-            fprintf(stderr, "[收尾] RESET 失败(%s)，只能拔插一次小尾巴\n", strerror(errno));
+            fprintf(stderr, "[ 收尾 ] RESET 失败(%s)，只能拔插一次小尾巴\n", strerror(errno));
         }
     } else {
-        fprintf(stderr, "[收尾] 驱动已全部交回，系统音频正常\n");
+        fprintf(stderr, "[ 收尾 ] 驱动已全部交回，系统音频正常\n");
     }
     g_ndisc = 0;
     g_disconnected = 0;
@@ -1156,9 +1156,14 @@ skip_clock:;
            按 UAC2 最常见的范围 -128~0 dB、步进 1/256 dB 盲写一次。 */
         /* 假定范围 -60~0 dB：40% 约 -28 dB，既压得住又不至于听不见 */
         g_vol_min = -40 * 256; g_vol_max = 0; g_vol_res = 256; g_vol_ok = 1;
-        if (volume_set_pct(g_vol_pct) == 0)
+        if (volume_set_pct(g_vol_pct) == 0) {
+            /* 盲写成功就算硬件音量生效：必须把 r 清零，
+               否则下面 `if (g_force_soft || r != 0)` 会再叠一层软件音量
+               —— 两重衰减（hw 46% + sw 46% ≈ -18dB 再叠 -28dB），
+               而且状态行会一直打"软件音量"（用户 2026-12-15 报的就是这个）。 */
+            r = 0;
             fprintf(stderr, "[音量] 硬件音量可用（只写模式，按 -40~0 dB 假定范围）\n");
-        else {
+        } else {
             g_vol_ok = 0;
             r = -1;
             fprintf(stderr, "[音量] 硬件音量写不进去（%s），改用软件音量\n", strerror(errno));
@@ -1340,8 +1345,14 @@ skip_clock:;
               · 没事可做 -> 200µs
               · 在途已经排满（等设备把 URB 收走）-> 80µs
               以前队列满了还在空转，CPU 跑满；后台被限流时更容易顿。 */
-        if (!did_something) usleep(200);
-        else if (inflight >= g_nurbs) usleep(200);   /* 队列满：让 CPU 歇一下 */
+        {
+            double _period_us = (double)g_fs * 1000000.0 / (double)(g_denom > 0 ? g_denom : 1000);
+            useconds_t _nap = (useconds_t)(_period_us / 2.0);
+            if (_nap < 200) _nap = 200;
+            if (_nap > 1000) _nap = 1000;
+            if (!did_something) usleep(_nap);
+            else if (inflight >= g_nurbs) usleep(_nap);   /* 队列满：让 CPU 歇一下 */
+        }
 
         /* 4) 统计与时限 */
         struct timespec now_ts;

@@ -29,7 +29,7 @@ def cmd_next(ctx, args):
         step = max(1, n_val)
     return ('next', step)
 
-@command('last', 'last / l        : 切换到上一首 (last -nN 退 N 首)', aliases=('l', 'prev', 'p'))
+@command('last', 'last / l        : 切换到上一首 (last -nN 退 N 首)', aliases=('l',))
 def cmd_last(ctx, args):
     step = 1
     n_val = _parse_n_arg(args)
@@ -79,7 +79,7 @@ def _parse_seconds(args):
     except ValueError:
         return None
 
-@command('forward', 'forward 30 / +30 : 进度 ±N 秒（+30 / -15）', aliases=('ff', 'seek'))
+@command('forward', 'forward 30 / +30 : 进度 ±N 秒（+30 / -15）', aliases=('ff',))
 def cmd_forward(ctx, args):
     seconds = _parse_seconds(args)
     if seconds is None:
@@ -123,7 +123,7 @@ def cmd_loop(ctx, args):
     print(get_str("loop_on") if ctx.loop_mode else get_str("loop_off"))
     return None
 
-@command('listloop', 'listloop (lc)   : 切换列表循环（播完最后一首回到第一首）', aliases=('lc', 'cycle'), group='play')
+@command('listloop', 'listloop (lc)   : 切换列表循环（播完最后一首回到第一首）', aliases=('lc',), group='play')
 def cmd_list_loop(ctx, args):
     ctx.list_loop_mode = not ctx.list_loop_mode
     _save_play_mode('列表' if ctx.list_loop_mode else '顺序')
@@ -143,7 +143,7 @@ def _live_out_line(ctx):
         if not info.get('rate'):
             return None
         from core.scanner import _khz
-        return ('USB 直连（独占）%s / %d bit%s'
+        return ('USB 独占模式 %s / %d bit%s'
                 % (_khz(info['rate']), int(info['bits']),
                    ('，alt %s' % info.get('alt')) if info.get('alt') else ''))
     except Exception:
@@ -271,11 +271,11 @@ def cmd_mode(ctx, args):
             print("\u2718 只会 顺序 / 单曲 / 列表 / 随机（或 0 1 2 3）")
             return None
         _set_play_mode(ctx, tgt)
-        print("\U0001F39A 播放模式 \u2192 %s" % tgt)
+        print("\U0001F39A [ 播放 ] \u2192 %s" % tgt)
         return None
     nxt = PLAY_MODES[(PLAY_MODES.index(cur) + 1) % len(PLAY_MODES)]
     _set_play_mode(ctx, nxt)
-    print("\U0001F39A 播放模式 \u2192 %s（顺序 \u2192 单曲 \u2192 列表 \u2192 随机 轮转）" % nxt)
+    print("\U0001F39A [ 播放 ] \u2192 %s（顺序 \u2192 单曲 \u2192 列表 \u2192 随机 轮转）" % nxt)
     return None
 
 

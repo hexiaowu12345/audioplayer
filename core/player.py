@@ -1,3 +1,5 @@
+_CAPS_TRIED = set()      # 本进程里已经试过自动补能力表的设备
+
 import os
 import sys
 import time
@@ -212,7 +214,7 @@ class Player:
                     # _start_usb 内部一般自己就降级了；能抛到这里的是
                     # "termux-usb 根本没法用"这类问题 —— 直接走系统输出，
                     # 千万别让它冒到引擎那边被计成"这首播放失败"。
-                    print('  [USB] 这一首改用系统输出：%s' % exc)
+                    print('  [ USB ] 这一首改用系统输出：%s' % exc)
                     self._last_was_usb = False
             try:
                 from core.scanner import get_audio_metadata
@@ -248,11 +250,11 @@ class Player:
         if usbdac.devs_query_failed() and usbdac.devs_query_timeouts() >= 2:
             if not _API_STUCK_NOTICE['said']:
                 _API_STUCK_NOTICE['said'] = True
-                print('  [USB] termux-usb 连续 %d 次没有响应（Termux:API 卡住了）'
+                print('  [ USB ] termux-usb 连续 %d 次没有响应（Termux:API 卡住了）'
                       % usbdac.devs_query_timeouts())
                 print('         修法：点开一次 Termux:API 应用（或强停后重开），再 usb on')
-                print('         本次运行先用系统输出播放，不影响听歌')
-            raise RuntimeError('termux-usb 没响应：%s' % (usbdac.devs_query_error() or '超时'))
+                print('         本次运行使用系统输出播放，不影响听歌')
+            raise RuntimeError('termux-usb 无响应：%s' % (usbdac.devs_query_error() or '超时'))
         src_rate, src_bits = 0, 0
         try:
             from core.scanner import get_audio_metadata
@@ -264,23 +266,38 @@ class Player:
             except Exception:
                 src_ch = 2
             if src_ch == 1:
-                print('  [USB] 单声道源：设备流接口固定 2 声道，会做一次上混')
+                print('  [ USB ] 单声道源：设备流接口固定 2 声道，会做一次上混')
         except Exception:
             pass
         prof = usbdac.get_profile(cfg.get('device'))
+        # 这台 DAC 还没有「能力表」时，开播前自动补一次（每台设备每进程只试一次）：
+        # 没有能力表 choose_format 只能退回"先按源采样率试一把"，
+        # 对只吃 48k 的设备会先送 44.1k → 没声/撕裂 → 再回退。
+        if not prof.get('rates'):
+            _k = usbdac.profile_key(prof) or ''
+            if _k and _k not in _CAPS_TRIED:
+                _CAPS_TRIED.add(_k)
+                try:
+                    _okc, _captext = usbdac.probe_caps(dev=cfg.get('device'),
+                                                       timeout=10)
+                    print('  [ USB ] 自动补能力表：%s' % _captext)
+                    if _okc:
+                        prof = usbdac.get_profile(cfg.get('device')) or prof
+                except Exception as _exc:
+                    print('  [ USB ] 自动补能力表失败：%r' % (_exc,))
         # 强制抢占内核驱动时，必须用"这台设备真实探测过"的拓扑，不能用内置兜底
         if usbdac.get_force() and prof.get('_source') != 'cache':
             raise RuntimeError('还没探测过当前设备的真实拓扑；'
-                               '先 set-usb probe（或 set-usb test）成功一次，再 set-usb on force')
+                               '先 audio-usb probe（或 audio-usb test）成功一次，再 audio-usb on force')
         _choice = {}
         rate, bits, notes = usbdac.choose_format(src_rate, src_bits, 2, profile=prof,
                                                  info=_choice)
         guessed_rate = bool(_choice.get('guessed'))
         for n in notes:
-            print('  [USB] ' + n)
+            print('  [ USB ] ' + n)
         lock = usbdac.get_rate_lock()
         if lock:
-            print('  [USB] 已锁定 %d Hz 输出（设备时钟改不动时的折中办法）' % lock)
+            print('  [ USB ] 已锁定 %d Hz 输出 ' % lock)
         # ---- A: 静默抢占 ----
         # 自己的输出已经在 start() 开头 stop() 掉了，这里再等系统把 DAC 放开。
         # Poweramp 的"暂停时释放 USB DAC"就是这个道理：流不停，接口就一直被占。
@@ -288,14 +305,14 @@ class Player:
         changed, last_rate = usbdac.note_rate(rate)
         if changed and usbdac.get_reconfig_wait() > 0:
             ms = usbdac.get_reconfig_wait()
-            print('  [USB] 采样率 %d -> %d Hz，静默 %d ms 让设备重新锁定'
+            print('  [ USB ] 采样率 %d -> %d Hz， %d ms 后设备重新锁定'
                   % (last_rate, rate, ms))
             time.sleep(ms / 1000.0)
 
         # 采样率改不动？先借系统输出把设备时钟预热到目标值再抢
         if usbdac.get_force() and usbdac.warmup_enabled():
             ok_w, msg_w = usbdac.warmup_rate(rate)
-            print('  [USB] ' + msg_w)
+            print('  [ USB ] ' + msg_w)
 
         # 预热/自己刚停掉输出之后，等 HAL 真正释放设备再抢（可配，默认 800ms）
         # 但"上一首也是我们自己独占放完的"这种情况，设备一直是我们在拿，
@@ -344,15 +361,17 @@ class Player:
             self.proc = self.usb.dec      # 时长/退出码逻辑复用 ffmpeg 进程
             usbdac.note_usb_success()
             self._last_was_usb = True      # 下一首切歌不用再等满 release_wait
-            try:
-                usbdac.mark_rate_ok(rate)      # 实测成功，记住这档采样率
-            except Exception:
-                pass
+            # 这里以前会调 usbdac.mark_rate_ok(rate) 把"这次播起来的采样率"记进
+            # usb_known_rates，再由 device_caps() 当成设备能力用。
+            # 后果：用户硬切一个设备根本不支持的速率，只要"播起来了"（其实没声/撕裂），
+            # 也会被记成支持 —— dac_profiles.json 里那串 44100/48000 就是这么来的。
+            # 现在 DAC 能力只认 dac_caps.json 的实测值（dacdesc/dac_caps.py 生成），
+            # 所以这段记录逻辑已删除。
             if self.usb.volume_mode == 'hw':
                 sup = self.usb.sink.hw_volume_supported()
                 if sup is False:
-                    print('  [USB] 当前设备不提供硬件音量，本次按 0 dB 输出；'
-                          '要调音量请用 vol sw')
+                    print('  [ USB ] 当前设备未提供硬件音量，本次按 0 dB 输出；'
+                          '调整音量请用 vol sw')
             return
         except Exception as exc:
             try:
@@ -381,11 +400,11 @@ class Player:
                     if _fmt_fail:
                         usbdac.mark_rate_bad(rate)
                     self._usb_rate_guessed = rate
-                    print('  [USB] %d Hz 起不来（%s）' % (int(rate), _msg[:60]))
+                    print('  [ USB ] %d Hz 起不来（%s）' % (int(rate), _msg[:60]))
                     if _fmt_fail:
-                        print('  [USB] 已把这一档记进"坏档位"，改用设备默认档位重试一次')
+                        print('  [ USB ] 已记录这一档记进"坏档位"，改用设备默认档位重试一次')
                     else:
-                        print('  [USB] 和采样率无关，不改记忆，直接用设备默认档位重试一次')
+                        print('  [ USB ] 和采样率无关，不改记忆，直接用设备默认档位重试一次')
                         print('         （想清空坏档位记忆：usb rate auto）')
                 except Exception:
                     pass
@@ -394,10 +413,10 @@ class Player:
             if usbdac.devs_query_failed():
                 # Termux:API 卡住的时候 termux-usb -l 会一直不回，超时后我们拿不到设备列表。
                 # 这种情况不能算"独占失败" —— 以前会累加到 2 次就把整轮降级成系统输出。
-                print('  [USB] 这次是 termux-usb -l 没响应（Termux:API 那边卡住了），'
-                      '不算独占失败')
+                print('  [ USB ]  termux-usb -l 响应异常（Termux:API 无响应），'
+                      '这不是独占失败')
                 print('         恢复：点开一次 Termux:API 应用（或强停后重开），再 usb on')
-                print('         本次这一首先用系统输出播放')
+                print('         本首歌曲使用系统输出')
             else:
                 usbdac.note_usb_failure(str(exc))
             self._last_was_usb = False      # 这一首落到系统输出，下一首重新等 HAL 放开
