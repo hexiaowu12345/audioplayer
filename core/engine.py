@@ -1810,16 +1810,16 @@ def _start_volbridge(ctx):
                     pct = int(round(vol * 100.0 / max(1, mx)))
                     br.state['applied'] = pct
                     usbdac.set_usb_volume(pct)
-                    print('  [音量] 首次运行/配置缺失：使用系统当前音量 %d%%' % pct)
+                    print('  [ 音量 ] 首次运行/配置缺失：使用系统当前音量 %d%%' % pct)
             except Exception:
                 pass
         br.start()
-        print('  [音量] 音量键桥已启动（%s%s）'
+        print('  [ 音量 ] 音量键桥已启动（%s%s）'
               % ('轮询系统音量' if prefs.get('poll') else '轮询关',
                  '，通知按钮已挂出' if prefs.get('notify') else ''))
         return br
     except Exception as exc:
-        print('  [音量] 音量键桥启动失败（不影响播放）：%r' % exc)
+        print('  [ 音量 ] 音量键桥启动失败（不影响播放）：%r' % exc)
         return None
 
 
@@ -2403,7 +2403,7 @@ def _usb_autostart():
     try:
         from utils import usbdac
         from utils import exclusive
-        print('  [USB] ' + usbdac.version_line())
+        print('  [ USB ] ' + usbdac.version_line())
         cfg = exclusive.get_config()
         if not cfg:
             # 没开独占：顺手看看有没有上次崩溃留下的独占进程占着声卡
