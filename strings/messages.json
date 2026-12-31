@@ -10,7 +10,7 @@
     "path_not_exist": "[ 警告 ] 路径不存在或无权访问 (请确认已运行 termux-setup-storage): {folder}",
     "no_audio": "[ 警告 ] 未找到任何音频文件。",
     "found_audio": "\u001b[32m  [ 扫描器 ] 共找到 {total} 个音频文件。\u001b[0m",
-    "hint": "\u001b[36m [ 提示 ] 输入 help 可以查看指令帮助\u001b[0m",
+    "hint": "\u001b[36m  [ 提示 ] 输入 help 可以查看指令帮助\u001b[0m",
     "playing": "\u001b[38;2;120;255;80;1m\n[{index}/{total}]  正在播放: {title} - {artist}\u001b[0m",
     "skip_file": "[ 播放 ] 跳过无法读取的文件: {file}",
     "seek_end": "[ 播放 ] 已到结尾，切下一首",
